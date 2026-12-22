@@ -7,20 +7,16 @@ const ThemeToggle: React.FC = () => {
 
   return (
     <button
+      type="button"
       onClick={toggleTheme}
-      className={`p-2 border rounded transition-all duration-150 focus:outline-none ${
-        isDarkMode 
-          ? 'border-[#2e2e2e] text-[#787774] hover:text-[#e9e9e9] hover:bg-[#2e2e2e]' 
-          : 'border-[#e9e9e9] text-[#787774] hover:text-[#37352f] hover:bg-[#f1f1ef]'
-      }`}
-      style={{ fontFamily: "'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}
+      className="inline-flex items-center justify-center w-11 h-11 sm:w-9 sm:h-9 rounded-md bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:border-light-outline dark:hover:border-dark-outline transition-colors duration-state-change ease-state-change"
       aria-label={isDarkMode ? 'Switch to light mode' : 'Switch to dark mode'}
       title={isDarkMode ? 'Switch to light mode' : 'Switch to dark mode'}
     >
       {isDarkMode ? (
-        <Moon className="h-3.5 w-3.5" />
+        <Sun className="h-[18px] w-[18px]" aria-hidden="true" />
       ) : (
-        <Sun className="h-3.5 w-3.5" />
+        <Moon className="h-[18px] w-[18px]" aria-hidden="true" />
       )}
     </button>
   );

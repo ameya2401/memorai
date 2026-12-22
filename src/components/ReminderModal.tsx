@@ -1,7 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { ExternalLink, X, Clock, Globe } from 'lucide-react';
 import { formatDistanceToNow, differenceInDays } from 'date-fns';
-import { useTheme } from '../contexts/ThemeContext';
 import type { Website } from '../types';
 
 interface ReminderModalProps {
@@ -19,27 +18,34 @@ const ReminderModal: React.FC<ReminderModalProps> = ({
   onCheckLater,
   onDismiss
 }) => {
-  const { isDarkMode } = useTheme();
   const [isProcessing, setIsProcessing] = useState(false);
-  
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isProcessing) {
+        onDismiss();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, isProcessing, onDismiss]);
+
   if (!isOpen) return null;
 
   const handleOpenWebsite = async () => {
     setIsProcessing(true);
     await onOpenWebsite();
-    // Don't reset isProcessing here as the modal will close
   };
 
   const handleCheckLater = async () => {
     setIsProcessing(true);
     await onCheckLater();
-    // Don't reset isProcessing here as the modal will close
   };
 
   const handleDismiss = async () => {
     setIsProcessing(true);
     await onDismiss();
-    // Don't reset isProcessing here as the modal will close
   };
 
   const daysAgo = differenceInDays(new Date(), new Date(website.created_at));
@@ -54,154 +60,108 @@ const ReminderModal: React.FC<ReminderModalProps> = ({
     }
   };
 
-  // Handle click outside to close
   const handleBackdropClick = (e: React.MouseEvent) => {
-    // Only close if clicking the backdrop, not the modal content
-    if (e.target === e.currentTarget) {
+    if (e.target === e.currentTarget && !isProcessing) {
       handleDismiss();
     }
   };
 
+  const faviconSrc = website.favicon || getFaviconUrl(website.url);
+
   return (
-    <div 
-      className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4"
+    <div
+      className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-gutter-md"
       onClick={handleBackdropClick}
-      style={{ fontFamily: "'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="reminder-modal-title"
     >
-      <div className={`rounded-lg shadow-xl max-w-md w-full transition-colors duration-300 ${
-        isDarkMode ? 'bg-[#191919] border border-[#2e2e2e]' : 'bg-white border border-[#e9e9e9]'
-      }`}>
-        {/* Header */}
-        <div className={`flex items-center justify-between p-4 border-b transition-colors duration-300 ${
-          isDarkMode ? 'border-[#2e2e2e]' : 'border-[#e9e9e9]'
-        }`}>
-          <div className="flex items-center gap-2">
-            <Clock className={`h-3.5 w-3.5 transition-colors duration-300 ${
-              isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-            }`} />
-            <h2 className={`text-sm font-medium transition-colors duration-300 ${
-              isDarkMode ? 'text-[#e9e9e9]' : 'text-[#37352f]'
-            }`}>Reminder</h2>
+      <div className="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant max-w-md w-full">
+        <div className="flex items-center justify-between px-gutter-lg py-gutter-md border-b border-light-outline-variant dark:border-dark-outline-variant">
+          <div className="flex items-center gap-gutter-sm">
+            <Clock className="h-4 w-4 text-light-tertiary dark:text-dark-tertiary" aria-hidden="true" />
+            <h2 id="reminder-modal-title" className="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">
+              Recall Reminder
+            </h2>
           </div>
           <button
+            type="button"
             onClick={handleDismiss}
             disabled={isProcessing}
-            className={`p-1 rounded transition-all duration-150 disabled:opacity-50 ${
-              isDarkMode 
-                ? 'text-[#787774] hover:text-[#e9e9e9] hover:bg-[#2e2e2e]' 
-                : 'text-[#787774] hover:text-[#37352f] hover:bg-[#f1f1ef]'
-            }`}
-            title="Don't remind me about this website again"
+            className="inline-flex items-center justify-center w-11 h-11 sm:w-9 sm:h-9 rounded-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change disabled:opacity-45"
+            title="Dismiss reminder permanently"
+            aria-label="Dismiss reminder permanently"
           >
             {isProcessing ? (
-              <div className={`w-3.5 h-3.5 border-2 border-t-transparent rounded-full animate-spin ${
-                isDarkMode ? 'border-[#e9e9e9]' : 'border-[#37352f]'
-              }`} />
+              <div className="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" />
             ) : (
-              <X className="h-3.5 w-3.5" />
+              <X className="h-4 w-4" aria-hidden="true" />
             )}
           </button>
         </div>
 
-        {/* Content */}
-        <div className="p-4">
-          <div className="flex items-start gap-3 mb-4">
-            {website.favicon || getFaviconUrl(website.url) ? (
-              <img
-                src={website.favicon || getFaviconUrl(website.url)!}
-                alt=""
-                className="w-6 h-6 rounded flex-shrink-0"
-                onError={(e) => {
-                  const target = e.target as HTMLImageElement;
-                  target.style.display = 'none';
-                }}
-              />
-            ) : (
-              <div className={`w-6 h-6 rounded flex items-center justify-center flex-shrink-0 transition-colors duration-300 ${
-                isDarkMode ? 'bg-[#2e2e2e]' : 'bg-[#f1f1ef]'
-              }`}>
-                <Globe className={`h-3.5 w-3.5 transition-colors duration-300 ${
-                  isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-                }`} />
-              </div>
-            )}
-            
+        <div className="p-gutter-lg space-y-gutter-md">
+          <div className="flex items-start gap-gutter-sm">
+            <div className="w-9 h-9 rounded-md bg-light-surface-container-high dark:bg-dark-surface-container-high flex items-center justify-center shrink-0">
+              {faviconSrc ? (
+                <img
+                  src={faviconSrc}
+                  alt=""
+                  className="w-5 h-5 rounded-sm"
+                  onError={(e) => {
+                    const target = e.target as HTMLImageElement;
+                    target.style.display = 'none';
+                  }}
+                />
+              ) : (
+                <Globe className="h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
+              )}
+            </div>
+
             <div className="flex-1 min-w-0">
-              <h3 className={`font-medium mb-1 line-clamp-2 text-sm transition-colors duration-300 ${
-                isDarkMode ? 'text-[#e9e9e9]' : 'text-[#37352f]'
-              }`}>
+              <h3 className="font-title text-title-md text-light-on-surface dark:text-dark-on-surface line-clamp-2">
                 {website.title}
               </h3>
-              <p className={`text-xs truncate mb-1 transition-colors duration-300 ${
-                isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-              }`}>
+              <p className="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant truncate mt-0.5">
                 {website.url}
               </p>
               {website.description && (
-                <p className={`text-xs line-clamp-2 transition-colors duration-300 ${
-                  isDarkMode ? 'text-[#c9c9c9]' : 'text-[#787774]'
-                }`}>
+                <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant line-clamp-2 mt-1.5">
                   {website.description}
                 </p>
               )}
             </div>
           </div>
 
-          <div className={`border rounded-lg p-3 mb-4 transition-colors duration-300 ${
-            isDarkMode 
-              ? 'bg-[#2e2e2e] border-[#2e2e2e]' 
-              : 'bg-[#f1f1ef] border-[#e9e9e9]'
-          }`}>
-            <p className={`text-xs font-normal transition-colors duration-300 ${
-              isDarkMode ? 'text-[#c9c9c9]' : 'text-[#787774]'
-            }`}>
-              <strong className="font-medium">{website.title}</strong> was added {timeAgo}
-              {daysAgo >= 3 && (
-                <span className={`transition-colors duration-300 ${
-                  isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-                }`}> ({daysAgo} days ago)</span>
-              )}.
-              Would you like to check it out?
+          <div className="rounded-md bg-light-tertiary-container dark:bg-dark-tertiary-container text-light-on-tertiary-container dark:text-dark-on-tertiary-container p-gutter-md">
+            <p className="font-body text-body-sm tabular-nums">
+              <strong className="font-medium">{website.title}</strong> was saved {timeAgo}
+              {daysAgo >= 3 && ` (${daysAgo} days ago)`}. Would you like to revisit it?
             </p>
           </div>
 
-          {/* Action Buttons */}
-          <div className="flex flex-col sm:flex-row gap-2">
+          <div className="flex flex-col sm:flex-row gap-gutter-sm">
             <button
+              type="button"
               onClick={handleOpenWebsite}
               disabled={isProcessing}
-              className={`flex-1 px-2 py-1.5 rounded-lg transition-all duration-150 text-sm font-normal flex items-center justify-center gap-2 disabled:opacity-50 ${
-                isDarkMode 
-                  ? 'bg-[#2e2e2e] text-[#e9e9e9] hover:bg-[#3e3e3e]' 
-                  : 'bg-[#f1f1ef] text-[#37352f] hover:bg-[#e9e9e9]'
-              }`}
+              className="flex-1 min-h-[44px] px-gutter-md py-gutter-sm rounded-md bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-md hover:opacity-90 transition-opacity duration-state-change flex items-center justify-center gap-gutter-xs disabled:opacity-45"
             >
-              {isProcessing ? (
-                <div className={`w-3.5 h-3.5 border-2 border-t-transparent rounded-full animate-spin ${
-                  isDarkMode ? 'border-[#e9e9e9]' : 'border-[#37352f]'
-                }`} />
-              ) : (
-                <ExternalLink className="h-3.5 w-3.5" />
-              )}
-              {isProcessing ? 'Opening...' : 'Open Website'}
+              <ExternalLink className="h-4 w-4" aria-hidden="true" />
+              <span>{isProcessing ? 'Opening...' : 'Open & Mark Read'}</span>
             </button>
             <button
+              type="button"
               onClick={handleCheckLater}
               disabled={isProcessing}
-              className={`flex-1 px-2 py-1.5 rounded-lg transition-all duration-150 text-sm font-normal disabled:opacity-50 ${
-                isDarkMode 
-                  ? 'bg-[#2e2e2e] text-[#c9c9c9] hover:bg-[#3e3e3e]' 
-                  : 'bg-[#f1f1ef] text-[#787774] hover:bg-[#e9e9e9]'
-              }`}
+              className="flex-1 min-h-[44px] px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-md hover:border-light-outline dark:hover:border-dark-outline transition-colors duration-state-change disabled:opacity-45"
             >
-              {isProcessing ? 'Saving...' : 'Check Later'}
+              {isProcessing ? 'Saving...' : 'Snooze 7d'}
             </button>
           </div>
 
-          <p className={`text-xs text-center mt-3 font-normal transition-colors duration-300 ${
-            isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-          }`}>
-            Click the × to stop reminders for this website
+          <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-center">
+            Click close to dismiss reminders for this website.
           </p>
         </div>
       </div>

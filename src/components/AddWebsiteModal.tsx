@@ -1,8 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
-import { useTheme } from '../contexts/ThemeContext';
-import { X, Plus, Globe, Tag, FileText, Link } from 'lucide-react';
+import { X, Plus, Globe, Tag, FileText, Link as LinkIcon } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 interface AddWebsiteModalProps {
@@ -10,6 +9,7 @@ interface AddWebsiteModalProps {
   onClose: () => void;
   onSuccess: () => void;
   categories: string[];
+  initialUrl?: string;
 }
 
 const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
@@ -17,26 +17,50 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
   onClose,
   onSuccess,
   categories,
+  initialUrl = '',
 }) => {
   const { user } = useAuth();
-  const { isDarkMode } = useTheme();
-  const [url, setUrl] = useState('');
+  const [url, setUrl] = useState(initialUrl);
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState('');
   const [newCategory, setNewCategory] = useState('');
   const [description, setDescription] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Initialize category to first available or empty
-  React.useEffect(() => {
+  // Initialize category and optional initialUrl when modal opens
+  useEffect(() => {
     if (isOpen) {
+      if (initialUrl) {
+        setUrl(initialUrl);
+      }
       if (categories.length > 0) {
         setCategory(categories[0]);
       } else {
-        setCategory('Uncategorized');
+        setCategory('Recently Added');
       }
     }
-  }, [isOpen, categories]);
+  }, [isOpen, categories, initialUrl]);
+
+  const handleClose = () => {
+    setUrl('');
+    setTitle('');
+    setCategory('');
+    setNewCategory('');
+    setDescription('');
+    onClose();
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,7 +100,6 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
         // Ignore duplicate error safely (code 23505)
         if (categoryError && categoryError.code !== '23505') {
           console.error('Error creating category:', categoryError);
-          // Continue anyway, as we can still try to save the website with this category string
         }
       }
 
@@ -91,11 +114,11 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
 
       if (error) throw error;
 
-      toast.success('Website added successfully!');
+      toast.success('Website saved');
       handleClose();
       onSuccess();
     } catch (error: unknown) {
-      const errorMessage = error instanceof Error ? error.message : 'Failed to add website';
+      const errorMessage = error instanceof Error ? error.message : 'Failed to save website';
       toast.error(errorMessage);
       console.error('Error:', error);
     } finally {
@@ -103,20 +126,9 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
     }
   };
 
-  const handleClose = () => {
-    setUrl('');
-    setTitle('');
-    setCategory('');
-    setNewCategory('');
-    setDescription('');
-    onClose();
-  };
-
   if (!isOpen) return null;
 
-  // Handle click outside to close
   const handleBackdropClick = (e: React.MouseEvent) => {
-    // Only close if clicking the backdrop, not the modal content
     if (e.target === e.currentTarget) {
       handleClose();
     }
@@ -124,87 +136,73 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 flex items-center justify-center p-4 z-50 ${isDarkMode ? 'bg-black bg-opacity-80' : 'bg-white bg-opacity-80'
-        }`}
+      className="fixed inset-0 bg-black/70 flex items-center justify-center p-gutter-md z-50"
       onClick={handleBackdropClick}
-      style={{ fontFamily: "'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="add-website-modal-title"
     >
-      <div className={`border rounded-lg w-full max-w-md transition-colors duration-300 ${isDarkMode ? 'bg-[#191919] border-[#2e2e2e]' : 'bg-white border-[#e9e9e9]'
-        }`}>
-        <div className={`flex items-center justify-between p-4 border-b transition-colors duration-300 ${isDarkMode ? 'border-[#2e2e2e]' : 'border-[#e9e9e9]'
-          }`}>
-          <h2 className={`text-sm font-medium flex items-center gap-2 transition-colors duration-300 ${isDarkMode ? 'text-[#e9e9e9]' : 'text-[#37352f]'
-            }`}>
-            <Plus className="h-3.5 w-3.5" />
-            Add Website
+      <div className="w-full max-w-md rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant animate-fade-in">
+        <div className="flex items-center justify-between px-gutter-lg py-gutter-md border-b border-light-outline-variant dark:border-dark-outline-variant">
+          <h2 id="add-website-modal-title" className="font-title text-title-md text-light-on-surface dark:text-dark-on-surface flex items-center gap-gutter-sm">
+            <Plus className="h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
+            Save Website
           </h2>
           <button
+            type="button"
             onClick={handleClose}
-            className={`rounded transition-all duration-150 ${isDarkMode
-              ? 'text-[#787774] hover:text-[#e9e9e9] hover:bg-[#2e2e2e]'
-              : 'text-[#787774] hover:text-[#37352f] hover:bg-[#f1f1ef]'
-              }`}
+            aria-label="Close modal"
+            className="inline-flex items-center justify-center w-11 h-11 sm:w-9 sm:h-9 rounded-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high transition-colors duration-state-change"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-4 space-y-4">
+        <form onSubmit={handleSubmit} className="p-gutter-lg space-y-gutter-md">
           <div>
-            <label htmlFor="url" className={`block text-sm font-medium mb-1 transition-colors duration-300 ${isDarkMode ? 'text-[#c9c9c9]' : 'text-[#787774]'
-              }`}>
+            <label htmlFor="add-url" className="block font-label text-label-md text-light-on-surface dark:text-dark-on-surface mb-1.5">
               URL *
             </label>
             <div className="relative">
-              <Link className={`absolute left-3 top-1/2 transform -translate-y-1/2 h-3.5 w-3.5 transition-colors duration-300 ${isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-                }`} />
+              <LinkIcon className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
               <input
-                id="url"
-                type="url"
+                id="add-url"
+                type="text"
+                inputMode="url"
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 required
                 placeholder="https://example.com"
-                className={`w-full pl-10 pr-3 py-1.5 border rounded-lg font-normal text-sm focus:outline-none transition-colors duration-300 ${isDarkMode
-                  ? 'border-[#2e2e2e] bg-[#191919] text-[#e9e9e9] placeholder-[#787774] focus:border-[#3e3e3e]'
-                  : 'border-[#e9e9e9] bg-white text-[#37352f] placeholder-[#9b9a97] focus:border-[#c9c9c9]'
-                  }`}
+                className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-mono text-body-sm text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
               />
             </div>
           </div>
 
           <div>
-            <label htmlFor="title" className={`block text-sm font-medium mb-1 transition-colors duration-300 ${isDarkMode ? 'text-[#c9c9c9]' : 'text-[#787774]'
-              }`}>
+            <label htmlFor="add-title" className="block font-label text-label-md text-light-on-surface dark:text-dark-on-surface mb-1.5">
               Title
             </label>
             <div className="relative">
-              <Globe className={`absolute left-3 top-1/2 transform -translate-y-1/2 h-3.5 w-3.5 transition-colors duration-300 ${isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-                }`} />
+              <Globe className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
               <input
-                id="title"
+                id="add-title"
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="Website title (optional)"
-                className={`w-full pl-10 pr-3 py-1.5 border rounded-lg font-normal text-sm focus:outline-none transition-colors duration-300 ${isDarkMode
-                  ? 'border-[#2e2e2e] bg-[#191919] text-[#e9e9e9] placeholder-[#787774] focus:border-[#3e3e3e]'
-                  : 'border-[#e9e9e9] bg-white text-[#37352f] placeholder-[#9b9a97] focus:border-[#c9c9c9]'
-                  }`}
+                className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
               />
             </div>
           </div>
 
           <div>
-            <label htmlFor="category" className={`block text-sm font-medium mb-1 transition-colors duration-300 ${isDarkMode ? 'text-[#c9c9c9]' : 'text-[#787774]'
-              }`}>
+            <label htmlFor="add-category" className="block font-label text-label-md text-light-on-surface dark:text-dark-on-surface mb-1.5">
               Category
             </label>
             <div className="relative">
-              <Tag className={`absolute left-3 top-1/2 transform -translate-y-1/2 h-3.5 w-3.5 transition-colors duration-300 ${isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-                }`} />
+              <Tag className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
               <select
-                id="category"
+                id="add-category"
                 value={category}
                 onChange={(e) => {
                   setCategory(e.target.value);
@@ -212,19 +210,16 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
                     setNewCategory('');
                   }
                 }}
-                className={`w-full pl-10 pr-3 py-1.5 border rounded-lg font-normal text-sm focus:outline-none transition-colors duration-300 appearance-none ${isDarkMode
-                  ? 'border-[#2e2e2e] bg-[#191919] text-[#e9e9e9]'
-                  : 'border-[#e9e9e9] bg-white text-[#37352f]'
-                  }`}
+                className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
               >
                 <option value="Uncategorized">Uncategorized</option>
-                <option value="Recently Added">📝 Recently Added</option>
+                <option value="Recently Added">Recently Added</option>
                 {categories.map((cat) => (
                   <option key={cat} value={cat}>
                     {cat}
                   </option>
                 ))}
-                <option value="__create_new__">➕ Create New Category</option>
+                <option value="__create_new__">+ Create New Category</option>
               </select>
             </div>
             {category === '__create_new__' && (
@@ -234,10 +229,8 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
                   value={newCategory}
                   onChange={(e) => setNewCategory(e.target.value)}
                   placeholder="Enter new category name..."
-                  className={`w-full px-2 py-1.5 border rounded-lg font-normal text-sm focus:outline-none transition-colors duration-300 ${isDarkMode
-                    ? 'border-[#2e2e2e] bg-[#191919] text-[#e9e9e9] placeholder-[#787774] focus:border-[#3e3e3e]'
-                    : 'border-[#e9e9e9] bg-white text-[#37352f] placeholder-[#9b9a97] focus:border-[#c9c9c9]'
-                    }`}
+                  aria-label="New category name"
+                  className="w-full min-h-[44px] px-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
                   autoFocus
                 />
               </div>
@@ -245,47 +238,36 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
           </div>
 
           <div>
-            <label htmlFor="description" className={`block text-sm font-medium mb-1 transition-colors duration-300 ${isDarkMode ? 'text-[#c9c9c9]' : 'text-[#787774]'
-              }`}>
+            <label htmlFor="add-description" className="block font-label text-label-md text-light-on-surface dark:text-dark-on-surface mb-1.5">
               Description
             </label>
             <div className="relative">
-              <FileText className={`absolute left-3 top-3 h-3.5 w-3.5 transition-colors duration-300 ${isDarkMode ? 'text-[#787774]' : 'text-[#787774]'
-                }`} />
+              <FileText className="absolute left-3 top-3 h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
               <textarea
-                id="description"
+                id="add-description"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Add a note about this website..."
                 rows={3}
-                className={`w-full pl-10 pr-3 py-2 border rounded-lg font-normal text-sm focus:outline-none resize-none transition-colors duration-300 ${isDarkMode
-                  ? 'border-[#2e2e2e] bg-[#191919] text-[#e9e9e9] placeholder-[#787774] focus:border-[#3e3e3e]'
-                  : 'border-[#e9e9e9] bg-white text-[#37352f] placeholder-[#9b9a97] focus:border-[#c9c9c9]'
-                  }`}
+                className="w-full pl-10 pr-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary resize-none transition-colors duration-state-change"
               />
             </div>
           </div>
 
-          <div className="flex gap-2 pt-4">
+          <div className="flex gap-gutter-sm pt-gutter-sm">
             <button
               type="button"
               onClick={handleClose}
-              className={`flex-1 px-2 py-1.5 border rounded-lg transition-all duration-150 text-sm font-normal ${isDarkMode
-                ? 'text-[#787774] border-[#2e2e2e] hover:text-[#e9e9e9] hover:bg-[#2e2e2e]'
-                : 'text-[#787774] border-[#e9e9e9] hover:text-[#37352f] hover:bg-[#f1f1ef]'
-                }`}
+              className="flex-1 min-h-[44px] px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-lg hover:border-light-outline dark:hover:border-dark-outline transition-colors duration-state-change"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={loading || !url.trim() || (category === '__create_new__' && !newCategory.trim())}
-              className={`flex-1 px-2 py-1.5 border rounded-lg transition-all duration-150 text-sm font-normal disabled:opacity-50 disabled:cursor-not-allowed ${isDarkMode
-                ? 'bg-[#2e2e2e] text-[#e9e9e9] border-[#2e2e2e] hover:bg-[#3e3e3e]'
-                : 'bg-[#f1f1ef] text-[#37352f] border-[#e9e9e9] hover:bg-[#e9e9e9]'
-                }`}
+              className="flex-1 min-h-[44px] px-gutter-md py-gutter-sm rounded-md bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change disabled:opacity-45 disabled:cursor-not-allowed"
             >
-              {loading ? 'Adding...' : 'Add Website'}
+              {loading ? 'Saving...' : 'Save Website'}
             </button>
           </div>
         </form>

@@ -1,7 +1,7 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 
 const MAX_RESULTS = 8;
-const PREFILTER_CANDIDATES = 80;  // More candidates for better semantic analysis
+const PREFILTER_CANDIDATES = 200; // Send full library (up to 200) so semantic matches aren't dropped by keyword prefilter
 const DESCRIPTION_SNIPPET = 400;  // More context for AI to understand domain/purpose
 
 const scoreWebsite = (queryLower, website) => {
@@ -79,8 +79,8 @@ export default async function handler(req, res) {
 
     const genAI = new GoogleGenerativeAI(apiKey);
 
-    // Try multiple model names in order of preference (updated for 2026)
-    const modelNames = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    // Try current Gemini 3 models first, with 2.5 fallback
+    const modelNames = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
     let selectedModelName = modelNames[0];
 
     const prompt = `You are a SEMANTIC search engine for a bookmarks app. Your job is to understand what each website ACTUALLY IS (its purpose/domain) and match it to the user's search intent.
@@ -124,7 +124,8 @@ Respond with JSON: {"ids": ["id1","id2"]}. No extra text.`;
             temperature: 0,
             topK: 32,
             topP: 0.8,
-            maxOutputTokens: 256,
+            maxOutputTokens: 512,
+            responseMimeType: 'application/json',
           },
         });
         const response = await result.response;

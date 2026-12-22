@@ -2,7 +2,7 @@ import type { Website } from '../types';
 import { smartSearch } from './smartSearch';
 
 const MAX_AI_RESULTS = 8;
-const PREFILTER_CANDIDATES = 60;  // Send more candidates for better semantic analysis
+const PREFILTER_CANDIDATES = 200; // Send full library (up to 200) so semantic matches aren't dropped by keyword prefilter
 const DESCRIPTION_SNIPPET = 400;  // More context for AI to understand domain
 
 const buildCandidates = (query: string, websites: Website[]): Website[] => {
@@ -50,8 +50,8 @@ const postProcess = (ids: string[] | undefined, websites: Website[], query: stri
     return textSearch(query, websites).slice(0, MAX_AI_RESULTS);
   }
 
-  // Stabilize ordering by re-running local relevance scoring on the matched set
-  return smartSearch(query, matched).websites.slice(0, MAX_AI_RESULTS);
+  // Preserve Gemini's semantic ranking order
+  return matched;
 };
 
 export const searchWebsitesWithAI = async (query: string, websites: Website[]): Promise<Website[]> => {
@@ -110,19 +110,7 @@ export const searchWebsitesWithAI = async (query: string, websites: Website[]): 
           }
 
           const genAI = new GoogleGenerativeAI(apiKey);
-          // Try multiple model names in order of preference
-          const modelNames = ['gemini-2.5-flash', 'gemini-2.0-flash'];
-
-          let model;
-          for (const name of modelNames) {
-            try {
-              model = genAI.getGenerativeModel({ model: name });
-              break;
-            } catch {
-              // ignore
-            }
-          }
-          if (!model) model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
+          const modelNames = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
 
           const prompt = `You are a SEMANTIC search engine for a bookmarks app. Your job is to understand what each website ACTUALLY IS (its purpose/domain) and match it to the user's search intent.
 
@@ -153,17 +141,31 @@ RULES:
 
 Respond with JSON: {"ids": ["id1","id2"]}. No extra text.`;
 
-          const result = await model.generateContent({
-            contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: {
-              temperature: 0,
-              topK: 32,
-              topP: 0.8,
-              maxOutputTokens: 256,
-            },
-          });
-          const response = await result.response;
-          const text = response.text();
+          let text = '';
+          let lastModelError: unknown = null;
+          for (const name of modelNames) {
+            try {
+              const attemptModel = genAI.getGenerativeModel({ model: name });
+              const result = await attemptModel.generateContent({
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                generationConfig: {
+                  temperature: 0,
+                  topK: 32,
+                  topP: 0.8,
+                  maxOutputTokens: 512,
+                  responseMimeType: 'application/json',
+                },
+              });
+              const response = await result.response;
+              text = response.text();
+              break;
+            } catch (modelErr) {
+              lastModelError = modelErr;
+            }
+          }
+          if (!text && lastModelError) {
+            throw lastModelError;
+          }
 
           console.log('[AI Search] Client-side API response received');
 
