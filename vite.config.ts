@@ -80,7 +80,7 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [react(), apiMiddleware()],
     optimizeDeps: {
-      exclude: ['lucide-react'],
+      include: ['lucide-react'],
     },
   };
 });
