@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { X, ExternalLink, Globe, Edit2, Save, Calendar, Bell, BellOff, Link2 } from 'lucide-react';
+import { X, ExternalLink, Globe, Edit2, Save, Calendar, Bell, BellOff, Link2, RefreshCw } from 'lucide-react';
 import { formatDistanceToNow, format, differenceInDays } from 'date-fns';
 import { supabase } from '../lib/supabase';
 import { checkReminderMigration } from '../lib/reminderMigration';
-import { findRelatedWebsites } from '../lib/recommender';
+import { enrichWebsiteById } from '../lib/enrichment';
+import { findRelatedWebsitesDetailed } from '../lib/recommender';
 import { useAuth } from '../contexts/AuthContext';
 import toast from 'react-hot-toast';
 import type { Website } from '../types';
@@ -18,6 +19,11 @@ interface WebsiteDetailsModalProps {
   onViewRelated?: (website: Website) => void;
 }
 
+const formatLabel = (val?: string | null) => {
+  if (!val || val === 'unknown') return null;
+  return val.replace(/_/g, ' ');
+};
+
 const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
   website,
   isOpen,
@@ -30,17 +36,18 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
   const { user } = useAuth();
   const [isEditing, setIsEditing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isProfiling, setIsProfiling] = useState(false);
   const [reminderMigrationExists, setReminderMigrationExists] = useState(true);
 
-  // Local state for immediate UI updates
   const [currentWebsite, setCurrentWebsite] = useState(website);
 
-  // Local state for editing form
   const [editData, setEditData] = useState({
     title: website.title,
     category: website.category,
     description: website.description || '',
     newCategory: '',
+    primary_purpose: website.primary_purpose || '',
+    alternatives_to: (website.alternatives_to || []).join(', '),
   });
 
   useEffect(() => {
@@ -50,6 +57,8 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
       category: website.category,
       description: website.description || '',
       newCategory: '',
+      primary_purpose: website.primary_purpose || '',
+      alternatives_to: (website.alternatives_to || []).join(', '),
     });
     setIsEditing(false);
   }, [website]);
@@ -80,6 +89,33 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
     }
   };
 
+  const handleAnalyzeProfile = async () => {
+    if (!user || isProfiling) return;
+    setIsProfiling(true);
+    try {
+      const result = await enrichWebsiteById(currentWebsite.id, true);
+      if (result?.website) {
+        setCurrentWebsite(result.website);
+        setEditData((prev) => ({
+          ...prev,
+          title: result.website!.title,
+          primary_purpose: result.website!.primary_purpose || '',
+          alternatives_to: (result.website!.alternatives_to || []).join(', '),
+        }));
+        toast.success('Website profile updated');
+        onUpdate();
+      } else if (result?.error) {
+        toast.error(result.error);
+      } else {
+        toast.error('Database migration required before profiling');
+      }
+    } catch (error: unknown) {
+      toast.error(error instanceof Error ? error.message : 'Failed to profile website');
+    } finally {
+      setIsProfiling(false);
+    }
+  };
+
   const handleSave = async () => {
     if (!user) return;
 
@@ -98,7 +134,7 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
           .from('categories')
           .insert({
             name: finalCategory,
-            user_id: user.id
+            user_id: user.id,
           })
           .select()
           .single();
@@ -108,26 +144,49 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
         }
       }
 
-      const { error } = await supabase
+      const parsedAlternatives = editData.alternatives_to
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+
+      const baseUpdates = {
+        title: editData.title.trim(),
+        category: finalCategory,
+        description: editData.description.trim() || null,
+        updated_at: new Date().toISOString(),
+      };
+
+      const extendedUpdates = {
+        ...baseUpdates,
+        primary_purpose: editData.primary_purpose.trim() || null,
+        alternatives_to: parsedAlternatives,
+      };
+
+      let updateRes = await supabase
         .from('websites')
-        .update({
-          title: editData.title.trim(),
-          category: finalCategory,
-          description: editData.description.trim() || null,
-          updated_at: new Date().toISOString(),
-        })
+        .update(extendedUpdates)
         .eq('id', currentWebsite.id)
         .eq('user_id', user.id);
 
-      if (error) throw error;
+      if (updateRes.error && updateRes.error.message?.includes('does not exist')) {
+        updateRes = await supabase
+          .from('websites')
+          .update(baseUpdates)
+          .eq('id', currentWebsite.id)
+          .eq('user_id', user.id);
+      }
+
+      if (updateRes.error) throw updateRes.error;
 
       toast.success('Website updated successfully');
 
-      setCurrentWebsite(prev => ({
+      setCurrentWebsite((prev) => ({
         ...prev,
         title: editData.title.trim(),
         category: finalCategory,
-        description: editData.description.trim() || undefined,
+        description: editData.description.trim() || null,
+        primary_purpose: editData.primary_purpose.trim() || null,
+        alternatives_to: parsedAlternatives,
         updated_at: new Date().toISOString(),
       }));
 
@@ -147,6 +206,8 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
       category: currentWebsite.category,
       description: currentWebsite.description || '',
       newCategory: '',
+      primary_purpose: currentWebsite.primary_purpose || '',
+      alternatives_to: (currentWebsite.alternatives_to || []).join(', '),
     });
     setIsEditing(false);
   };
@@ -163,10 +224,10 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
       const newReminderStatus = !currentWebsite.reminder_dismissed;
       const newLastRemindedAt = newReminderStatus ? null : new Date().toISOString();
 
-      setCurrentWebsite(prev => ({
+      setCurrentWebsite((prev) => ({
         ...prev,
         reminder_dismissed: newReminderStatus,
-        last_reminded_at: newLastRemindedAt
+        last_reminded_at: newLastRemindedAt,
       }));
 
       const { error } = await supabase
@@ -180,18 +241,12 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
         .select();
 
       if (error) {
-        setCurrentWebsite(prev => ({
+        setCurrentWebsite((prev) => ({
           ...prev,
           reminder_dismissed: !newReminderStatus,
-          last_reminded_at: !newReminderStatus ? null : new Date().toISOString()
+          last_reminded_at: !newReminderStatus ? null : new Date().toISOString(),
         }));
-
-        if (error.message.includes('column "reminder_dismissed" of relation "websites" does not exist') ||
-          error.message.includes('column "last_reminded_at" of relation "websites" does not exist')) {
-          toast.error('Reminder feature not yet available. Database migration needed.');
-        } else {
-          toast.error('Failed to update reminder settings');
-        }
+        toast.error('Failed to update reminder settings');
         throw error;
       }
 
@@ -215,6 +270,15 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
   };
 
   const faviconSrc = currentWebsite.favicon || getFaviconUrl(currentWebsite.url);
+  const resourceTypeLabel = formatLabel(currentWebsite.resource_type);
+  const pricingLabel = formatLabel(currentWebsite.pricing_model);
+  const hostingLabel = formatLabel(currentWebsite.hosting_type);
+  const hasProfileDetails = Boolean(
+    currentWebsite.primary_purpose ||
+    (currentWebsite.use_cases && currentWebsite.use_cases.length > 0) ||
+    (currentWebsite.capabilities && currentWebsite.capabilities.length > 0) ||
+    (currentWebsite.alternatives_to && currentWebsite.alternatives_to.length > 0)
+  );
 
   return (
     <div
@@ -225,7 +289,6 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
       aria-labelledby="website-details-title"
     >
       <div className="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant max-w-2xl w-full max-h-[90vh] overflow-y-auto animate-fade-in">
-        {/* Header */}
         <div className="flex items-center justify-between px-gutter-lg py-gutter-md border-b border-light-outline-variant dark:border-dark-outline-variant">
           <div className="flex items-center gap-gutter-sm min-w-0">
             <div className="w-9 h-9 rounded-md bg-light-surface-container-high dark:bg-dark-surface-container-high flex items-center justify-center shrink-0">
@@ -250,15 +313,27 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
 
           <div className="flex items-center gap-gutter-sm shrink-0">
             {!isEditing && (
-              <button
-                type="button"
-                onClick={() => setIsEditing(true)}
-                className="min-h-[44px] sm:min-h-[36px] px-gutter-md py-1.5 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-md hover:border-light-outline dark:hover:border-dark-outline transition-colors duration-state-change flex items-center gap-gutter-xs"
-                title="Edit website"
-              >
-                <Edit2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Edit</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleAnalyzeProfile}
+                  disabled={isProfiling}
+                  className="min-h-[44px] sm:min-h-[36px] px-gutter-md py-1.5 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-md hover:border-light-outline dark:hover:border-dark-outline transition-colors duration-state-change flex items-center gap-gutter-xs disabled:opacity-45"
+                  title="Analyze website purpose and extract search profile"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isProfiling ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  <span>{isProfiling ? 'Profiling...' : hasProfileDetails ? 'Refresh Profile' : 'Profile Site'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsEditing(true)}
+                  className="min-h-[44px] sm:min-h-[36px] px-gutter-md py-1.5 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-md hover:border-light-outline dark:hover:border-dark-outline transition-colors duration-state-change flex items-center gap-gutter-xs"
+                  title="Edit website"
+                >
+                  <Edit2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Edit</span>
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -271,9 +346,7 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
           </div>
         </div>
 
-        {/* Content */}
         <div className="p-gutter-lg space-y-gutter-md">
-          {/* Title */}
           <div>
             <label htmlFor="detail-title" className="block font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
               Title
@@ -283,7 +356,7 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
                 id="detail-title"
                 type="text"
                 value={editData.title}
-                onChange={(e) => setEditData(prev => ({ ...prev, title: e.target.value }))}
+                onChange={(e) => setEditData((prev) => ({ ...prev, title: e.target.value }))}
                 className="w-full min-h-[44px] px-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
                 placeholder="Website title"
               />
@@ -294,7 +367,6 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
             )}
           </div>
 
-          {/* URL */}
           <div>
             <span className="block font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
               URL
@@ -321,7 +393,6 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
             </div>
           </div>
 
-          {/* Category */}
           <div>
             <label htmlFor="detail-category" className="block font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
               Category
@@ -331,7 +402,7 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
                 <select
                   id="detail-category"
                   value={editData.category}
-                  onChange={(e) => setEditData(prev => ({ ...prev, category: e.target.value, newCategory: '' }))}
+                  onChange={(e) => setEditData((prev) => ({ ...prev, category: e.target.value, newCategory: '' }))}
                   className="w-full min-h-[44px] px-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
                 >
                   <option value="Uncategorized">Uncategorized</option>
@@ -347,7 +418,7 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
                   <input
                     type="text"
                     value={editData.newCategory}
-                    onChange={(e) => setEditData(prev => ({ ...prev, newCategory: e.target.value }))}
+                    onChange={(e) => setEditData((prev) => ({ ...prev, newCategory: e.target.value }))}
                     placeholder="Enter new category name..."
                     aria-label="New category name"
                     className="w-full min-h-[44px] mt-2 px-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
@@ -356,36 +427,173 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
                 )}
               </div>
             ) : (
-              <span className="inline-flex items-center px-gutter-sm py-gutter-xs rounded-full bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container font-label text-label-sm">
-                {currentWebsite.category}
-              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center px-gutter-sm py-gutter-xs rounded-full bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container font-label text-label-sm">
+                  {currentWebsite.category}
+                </span>
+                {resourceTypeLabel && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant capitalize">
+                    {resourceTypeLabel}
+                  </span>
+                )}
+                {pricingLabel && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant capitalize">
+                    {pricingLabel}
+                  </span>
+                )}
+                {hostingLabel && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant capitalize">
+                    {hostingLabel}
+                  </span>
+                )}
+                {typeof currentWebsite.http_status === 'number' && (
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-sm font-mono text-mono-sm ${
+                      currentWebsite.http_status >= 400
+                        ? 'bg-light-error-container dark:bg-dark-error-container text-light-on-error-container dark:text-dark-on-error-container'
+                        : 'bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                    }`}
+                  >
+                    HTTP {currentWebsite.http_status}
+                  </span>
+                )}
+              </div>
             )}
           </div>
 
-          {/* Description */}
           <div>
             <label htmlFor="detail-description" className="block font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
-              Description
+              Your Notes
             </label>
             {isEditing ? (
               <textarea
                 id="detail-description"
                 value={editData.description}
-                onChange={(e) => setEditData(prev => ({ ...prev, description: e.target.value }))}
-                rows={4}
+                onChange={(e) => setEditData((prev) => ({ ...prev, description: e.target.value }))}
+                rows={3}
                 className="w-full px-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
-                placeholder="Add a description or notes about this website..."
+                placeholder="Add personal notes about why you saved this..."
               />
             ) : (
               <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant text-pretty">
                 {currentWebsite.description || (
-                  <span className="italic opacity-80">No description added</span>
+                  <span className="italic opacity-80">No personal notes added</span>
                 )}
               </p>
             )}
           </div>
 
-          {/* Metadata & Reminder Status */}
+          {/* Functional Profile Section */}
+          <div className="p-gutter-md rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant space-y-gutter-sm">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-label text-label-md text-light-on-surface dark:text-dark-on-surface">
+                Functional Profile (What This Website Does)
+              </h3>
+              {currentWebsite.enrichment_status && (
+                <span className="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  {currentWebsite.enrichment_status}
+                </span>
+              )}
+            </div>
+
+            {isEditing ? (
+              <div className="space-y-gutter-sm">
+                <div>
+                  <label htmlFor="detail-purpose" className="block font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
+                    Primary Purpose
+                  </label>
+                  <textarea
+                    id="detail-purpose"
+                    value={editData.primary_purpose}
+                    onChange={(e) => setEditData((prev) => ({ ...prev, primary_purpose: e.target.value }))}
+                    rows={2}
+                    placeholder="Objective description of what this site does..."
+                    className="w-full px-3 py-2 rounded-md bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-sm text-light-on-surface dark:text-dark-on-surface"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="detail-alternatives" className="block font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
+                    Alternative To (comma-separated)
+                  </label>
+                  <input
+                    id="detail-alternatives"
+                    type="text"
+                    value={editData.alternatives_to}
+                    onChange={(e) => setEditData((prev) => ({ ...prev, alternatives_to: e.target.value }))}
+                    placeholder="vercel, heroku, netlify"
+                    className="w-full min-h-[40px] px-3 py-1.5 rounded-md bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface"
+                  />
+                </div>
+              </div>
+            ) : hasProfileDetails ? (
+              <div className="space-y-gutter-sm">
+                {currentWebsite.primary_purpose && (
+                  <p className="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface text-pretty">
+                    {currentWebsite.primary_purpose}
+                  </p>
+                )}
+
+                {currentWebsite.use_cases && currentWebsite.use_cases.length > 0 && (
+                  <div>
+                    <span className="block font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
+                      Use cases
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {currentWebsite.use_cases.map((u) => (
+                        <span
+                          key={u}
+                          className="px-2 py-0.5 rounded-sm bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-sm text-light-on-surface dark:text-dark-on-surface"
+                        >
+                          {u}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {currentWebsite.alternatives_to && currentWebsite.alternatives_to.length > 0 && (
+                  <div>
+                    <span className="block font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
+                      Alternative to
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {currentWebsite.alternatives_to.map((alt) => (
+                        <span
+                          key={alt}
+                          className="px-2 py-0.5 rounded-sm bg-light-tertiary-container dark:bg-dark-tertiary-container text-light-on-tertiary-container dark:text-dark-on-tertiary-container font-mono text-mono-sm"
+                        >
+                          {alt}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {currentWebsite.tech_stack && currentWebsite.tech_stack.length > 0 && (
+                  <div>
+                    <span className="block font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
+                      Stack &amp; Ecosystem
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {currentWebsite.tech_stack.map((tech) => (
+                        <span
+                          key={tech}
+                          className="px-2 py-0.5 rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant"
+                        >
+                          {tech}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                Not profiled yet. Click Profile Site above to extract what this website does for specialized search.
+              </p>
+            )}
+          </div>
+
           <div className="border-t border-light-outline-variant dark:border-dark-outline-variant pt-gutter-md space-y-gutter-md">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
               <div className="flex items-center gap-gutter-xs">
@@ -415,10 +623,11 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
                   <button
                     type="button"
                     onClick={handleToggleReminders}
-                    className={`min-h-[36px] px-gutter-md py-1 rounded-full font-label text-label-sm transition-colors duration-state-change ${currentWebsite.reminder_dismissed
-                      ? 'bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container hover:border hover:border-light-outline'
-                      : 'bg-light-tertiary-container dark:bg-dark-tertiary-container text-light-on-tertiary-container dark:text-dark-on-tertiary-container hover:opacity-90'
-                      }`}
+                    className={`min-h-[36px] px-gutter-md py-1 rounded-full font-label text-label-sm transition-colors duration-state-change ${
+                      currentWebsite.reminder_dismissed
+                        ? 'bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container hover:border hover:border-light-outline'
+                        : 'bg-light-tertiary-container dark:bg-dark-tertiary-container text-light-on-tertiary-container dark:text-dark-on-tertiary-container hover:opacity-90'
+                    }`}
                   >
                     {currentWebsite.reminder_dismissed ? 'Enable Reminders' : 'Disable Reminders'}
                   </button>
@@ -427,15 +636,13 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
                   <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1.5 tabular-nums">
                     {differenceInDays(new Date(), new Date(currentWebsite.created_at)) >= 3
                       ? 'This website is eligible for Today\'s Recall reminders.'
-                      : `Reminders will start in ${3 - differenceInDays(new Date(), new Date(currentWebsite.created_at))} day(s).`
-                    }
+                      : `Reminders will start in ${3 - differenceInDays(new Date(), new Date(currentWebsite.created_at))} day(s).`}
                   </p>
                 )}
               </div>
             )}
           </div>
 
-          {/* Save / Cancel Edit Actions */}
           {isEditing && (
             <div className="flex items-center justify-end gap-gutter-sm pt-gutter-md border-t border-light-outline-variant dark:border-dark-outline-variant">
               <button
@@ -467,10 +674,9 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
             </div>
           )}
 
-          {/* Related Websites Section */}
           {!isEditing && allWebsites.length > 1 && (() => {
-            const relatedWebsites = findRelatedWebsites(currentWebsite, allWebsites, 4);
-            if (relatedWebsites.length === 0) return null;
+            const relatedResults = findRelatedWebsitesDetailed(currentWebsite, allWebsites, 4);
+            if (relatedResults.length === 0) return null;
 
             return (
               <div className="pt-gutter-md border-t border-light-outline-variant dark:border-dark-outline-variant">
@@ -481,7 +687,7 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
                   </h3>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm">
-                  {relatedWebsites.map((relatedSite) => (
+                  {relatedResults.map(({ website: relatedSite, reasons }) => (
                     <button
                       type="button"
                       key={relatedSite.id}
@@ -501,7 +707,7 @@ const WebsiteDetailsModal: React.FC<WebsiteDetailsModalProps> = ({
                             {relatedSite.title}
                           </p>
                           <p className="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant truncate mt-0.5">
-                            {relatedSite.category}
+                            {reasons[0] || relatedSite.category}
                           </p>
                         </div>
                       </div>

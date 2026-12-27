@@ -1,147 +1,152 @@
-import type { Website } from '../types';
+import type { Website, WebsiteRelation } from '../types';
 
-/**
- * Zero-cost content-based recommender system for finding related websites.
- * Uses multiple signals to compute similarity scores without any external API calls.
- */
-
-// Extract domain from URL
 const getDomain = (url: string): string => {
-    try {
-        return new URL(url).hostname.replace('www.', '');
-    } catch {
-        return '';
-    }
+  try {
+    return new URL(url).hostname.replace(/^www\./, '').toLowerCase();
+  } catch {
+    return '';
+  }
 };
 
-// Tokenize text into meaningful words
 const tokenize = (text: string): Set<string> => {
-    if (!text) return new Set();
-    return new Set(
-        text
-            .toLowerCase()
-            .replace(/[^a-z0-9\s]/g, ' ')
-            .split(/\s+/)
-            .filter(word => word.length > 2) // Ignore very short words
-    );
+  if (!text) return new Set();
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((word) => word.length > 2)
+  );
 };
 
-// Calculate Jaccard similarity between two sets
 const jaccardSimilarity = (setA: Set<string>, setB: Set<string>): number => {
-    if (setA.size === 0 && setB.size === 0) return 0;
-
-    const intersection = new Set([...setA].filter(x => setB.has(x)));
-    const union = new Set([...setA, ...setB]);
-
-    return intersection.size / union.size;
+  if (setA.size === 0 || setB.size === 0) return 0;
+  const intersection = [...setA].filter((x) => setB.has(x)).length;
+  const union = new Set([...setA, ...setB]).size;
+  return union === 0 ? 0 : intersection / union;
 };
 
-interface ScoredWebsite {
-    website: Website;
-    score: number;
-    reasons: string[];
+const arrayOverlap = (a?: string[] | null, b?: string[] | null): string[] => {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || b.length === 0) return [];
+  const setB = new Set(b.map((s) => s.toLowerCase()));
+  return a.filter((item) => setB.has(item.toLowerCase()));
+};
+
+export interface RelatedWebsiteResult {
+  website: Website;
+  score: number;
+  reasons: string[];
 }
 
-/**
- * Find related websites based on content similarity.
- * 
- * Scoring algorithm:
- * - Same category: +5 points
- * - Title word overlap: +0-4 points (based on Jaccard similarity)
- * - Same domain: +3 points
- * - Description overlap: +0-3 points (based on Jaccard similarity)
- * 
- * @param currentWebsite The website to find related items for
- * @param allWebsites All available websites to compare against
- * @param limit Maximum number of related websites to return (default: 4)
- * @returns Array of related websites sorted by relevance
- */
-export const findRelatedWebsites = (
-    currentWebsite: Website,
-    allWebsites: Website[],
-    limit: number = 4
-): Website[] => {
-    const currentDomain = getDomain(currentWebsite.url);
-    const currentTitleTokens = tokenize(currentWebsite.title);
-    const currentDescTokens = tokenize(currentWebsite.description || '');
+export const findRelatedWebsitesDetailed = (
+  currentWebsite: Website,
+  allWebsites: Website[],
+  limit: number = 4,
+  storedRelations: WebsiteRelation[] = []
+): RelatedWebsiteResult[] => {
+  const byId = new Map(allWebsites.map((w) => [w.id, w] as const));
 
-    const scoredWebsites: ScoredWebsite[] = allWebsites
-        .filter(w => w.id !== currentWebsite.id) // Exclude current website
-        .map(website => {
-            let score = 0;
-            const reasons: string[] = [];
+  if (storedRelations.length > 0) {
+    const precomputed = storedRelations
+      .filter((r) => r.source_id === currentWebsite.id && byId.has(r.target_id))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map((r) => ({
+        website: byId.get(r.target_id)!,
+        score: r.score,
+        reasons: [r.reason || `Related (${r.relation_type})`],
+      }));
+    if (precomputed.length > 0) return precomputed;
+  }
 
-            // 1. Category match (+5 points)
-            if (website.category === currentWebsite.category) {
-                score += 5;
-                reasons.push('Same category');
-            }
+  const currentDomain = currentWebsite.domain || getDomain(currentWebsite.url);
+  const currentTitleTokens = tokenize(currentWebsite.title);
+  const currentPurposeTokens = tokenize(
+    `${currentWebsite.primary_purpose || ''} ${currentWebsite.description || ''} ${(currentWebsite.use_cases || []).join(' ')}`
+  );
 
-            // 2. Domain match (+3 points)
-            const websiteDomain = getDomain(website.url);
-            if (currentDomain && websiteDomain === currentDomain) {
-                score += 3;
-                reasons.push('Same website');
-            }
+  const scored: RelatedWebsiteResult[] = allWebsites
+    .filter((w) => w.id !== currentWebsite.id)
+    .map((website) => {
+      let score = 0;
+      const reasons: string[] = [];
 
-            // 3. Title similarity (+0-4 points)
-            const titleTokens = tokenize(website.title);
-            const titleSimilarity = jaccardSimilarity(currentTitleTokens, titleTokens);
-            if (titleSimilarity > 0) {
-                const titleScore = Math.round(titleSimilarity * 4);
-                score += titleScore;
-                if (titleScore > 0) {
-                    reasons.push('Similar title');
-                }
-            }
+      const sharedAlts = arrayOverlap(currentWebsite.alternatives_to, website.alternatives_to);
+      if (sharedAlts.length > 0) {
+        score += 6 + sharedAlts.length * 2;
+        reasons.push(`Alternative in same space (${sharedAlts.slice(0, 2).join(', ')})`);
+      }
 
-            // 4. Description similarity (+0-3 points)
-            if (currentDescTokens.size > 0) {
-                const descTokens = tokenize(website.description || '');
-                const descSimilarity = jaccardSimilarity(currentDescTokens, descTokens);
-                if (descSimilarity > 0) {
-                    const descScore = Math.round(descSimilarity * 3);
-                    score += descScore;
-                    if (descScore > 0) {
-                        reasons.push('Similar description');
-                    }
-                }
-            }
+      const sharedStack = arrayOverlap(currentWebsite.tech_stack, website.tech_stack);
+      if (sharedStack.length > 0) {
+        score += 2 + sharedStack.length * 1.5;
+        reasons.push(`Shared stack: ${sharedStack.slice(0, 2).join(', ')}`);
+      }
 
-            return { website, score, reasons };
-        })
-        .filter(item => item.score > 0) // Only include items with at least some similarity
-        .sort((a, b) => b.score - a.score); // Sort by score descending
+      const sharedTags = arrayOverlap(currentWebsite.ai_tags, website.ai_tags);
+      if (sharedTags.length > 0) {
+        score += sharedTags.length * 1.5;
+        if (reasons.length === 0) {
+          reasons.push(`Shared topics: ${sharedTags.slice(0, 2).join(', ')}`);
+        }
+      }
 
-    return scoredWebsites.slice(0, limit).map(item => item.website);
+      if (currentWebsite.resource_type && website.resource_type === currentWebsite.resource_type) {
+        score += 1.5;
+      }
+
+      const purposeSim = jaccardSimilarity(
+        currentPurposeTokens,
+        tokenize(`${website.primary_purpose || ''} ${website.description || ''} ${(website.use_cases || []).join(' ')}`)
+      );
+      if (purposeSim > 0) {
+        score += purposeSim * 6;
+        if (purposeSim >= 0.15 && reasons.length === 0) {
+          reasons.push('Similar purpose and use case');
+        }
+      }
+
+      if (website.category === currentWebsite.category && website.category !== 'Recently Added') {
+        score += 3;
+        if (reasons.length === 0) {
+          reasons.push(`Category: ${website.category}`);
+        }
+      }
+
+      const websiteDomain = website.domain || getDomain(website.url);
+      if (currentDomain && websiteDomain === currentDomain) {
+        score += 2;
+        reasons.push(`Same domain: ${currentDomain}`);
+      }
+
+      const titleSim = jaccardSimilarity(currentTitleTokens, tokenize(website.title));
+      if (titleSim > 0) {
+        score += titleSim * 3;
+      }
+
+      return { website, score, reasons };
+    })
+    .filter((item) => item.score >= 2)
+    .sort((a, b) => b.score - a.score);
+
+  return scored.slice(0, limit);
 };
 
-/**
- * Get a human-readable explanation for why websites are related.
- * Useful for debugging or showing "why" to users.
- */
+export const findRelatedWebsites = (
+  currentWebsite: Website,
+  allWebsites: Website[],
+  limit: number = 4
+): Website[] => {
+  return findRelatedWebsitesDetailed(currentWebsite, allWebsites, limit).map((r) => r.website);
+};
+
 export const getRelationshipReason = (
-    currentWebsite: Website,
-    relatedWebsite: Website
+  currentWebsite: Website,
+  relatedWebsite: Website
 ): string[] => {
-    const reasons: string[] = [];
-
-    if (relatedWebsite.category === currentWebsite.category) {
-        reasons.push(`Same category: ${currentWebsite.category}`);
-    }
-
-    const currentDomain = getDomain(currentWebsite.url);
-    const relatedDomain = getDomain(relatedWebsite.url);
-    if (currentDomain && relatedDomain === currentDomain) {
-        reasons.push(`Same website: ${currentDomain}`);
-    }
-
-    const currentTokens = tokenize(currentWebsite.title);
-    const relatedTokens = tokenize(relatedWebsite.title);
-    const commonWords = [...currentTokens].filter(w => relatedTokens.has(w));
-    if (commonWords.length > 0) {
-        reasons.push(`Common keywords: ${commonWords.slice(0, 3).join(', ')}`);
-    }
-
-    return reasons.length > 0 ? reasons : ['Potentially related content'];
+  const result = findRelatedWebsitesDetailed(currentWebsite, [currentWebsite, relatedWebsite], 1);
+  if (result.length > 0 && result[0].reasons.length > 0) {
+    return result[0].reasons;
+  }
+  return ['Potentially related resource'];
 };

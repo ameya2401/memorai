@@ -7,7 +7,11 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/unit.test.mjs",
+    "benchmark:search": "node tests/search-benchmark.mjs",
+    "audit:db": "node scripts/audit-db.mjs",
+    "backfill:profiles": "node scripts/backfill-profiles.mjs"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
