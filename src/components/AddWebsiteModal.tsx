@@ -1,15 +1,18 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
+import { normalizeClientUrl } from '../lib/url';
 import { useAuth } from '../contexts/AuthContext';
 import { X, Plus, Globe, Tag, FileText, Link as LinkIcon } from 'lucide-react';
 import toast from 'react-hot-toast';
+import type { Website } from '../types';
 
 interface AddWebsiteModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (createdWebsite?: Website) => void;
   categories: string[];
   initialUrl?: string;
+  existingWebsites?: Website[];
 }
 
 const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
@@ -18,6 +21,7 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
   onSuccess,
   categories,
   initialUrl = '',
+  existingWebsites = [],
 }) => {
   const { user } = useAuth();
   const [url, setUrl] = useState(initialUrl);
@@ -27,7 +31,6 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
   const [description, setDescription] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Initialize category and optional initialUrl when modal opens
   useEffect(() => {
     if (isOpen) {
       if (initialUrl) {
@@ -66,18 +69,27 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
     e.preventDefault();
     if (!user) return;
 
+    const norm = normalizeClientUrl(url);
+    if (!norm.valid) {
+      toast.error(norm.error || 'Enter a valid URL');
+      return;
+    }
+
+    const duplicate = existingWebsites.find((w) => {
+      if (w.canonical_url && w.canonical_url === norm.canonicalUrl) return true;
+      const wNorm = normalizeClientUrl(w.url);
+      return wNorm.valid && wNorm.canonicalUrl === norm.canonicalUrl;
+    });
+    if (duplicate) {
+      toast(`Already saved as "${duplicate.title}"`);
+      return;
+    }
+
     setLoading(true);
 
     try {
-      // Ensure URL has protocol
-      let processedUrl = url.trim();
-      if (!processedUrl.startsWith('http://') && !processedUrl.startsWith('https://')) {
-        processedUrl = 'https://' + processedUrl;
-      }
-
       let finalCategory = category;
 
-      // Handle new category creation
       if (category === '__create_new__') {
         const trimmedNewCategory = newCategory.trim();
         if (!trimmedNewCategory) {
@@ -87,36 +99,47 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
         }
         finalCategory = trimmedNewCategory;
 
-        // Create the new category
         const { error: categoryError } = await supabase
           .from('categories')
           .insert({
             name: finalCategory,
-            user_id: user.id
+            user_id: user.id,
           })
           .select()
           .single();
 
-        // Ignore duplicate error safely (code 23505)
         if (categoryError && categoryError.code !== '23505') {
           console.error('Error creating category:', categoryError);
         }
       }
 
-      const { error } = await supabase.from('websites').insert({
-        url: processedUrl,
-        title: title.trim() || processedUrl,
+      const basePayload = {
+        url: norm.url,
+        title: title.trim() || norm.domain,
         category: finalCategory,
         description: description.trim() || null,
         user_id: user.id,
-        favicon: `https://www.google.com/s2/favicons?domain=${new URL(processedUrl).hostname}&sz=32`,
-      });
+        favicon: `https://www.google.com/s2/favicons?domain=${norm.domain}&sz=32`,
+      };
 
-      if (error) throw error;
+      const extendedPayload = {
+        ...basePayload,
+        canonical_url: norm.canonicalUrl,
+        domain: norm.domain,
+        enrichment_status: 'pending',
+      };
+
+      let insertRes = await supabase.from('websites').insert(extendedPayload).select().single();
+      if (insertRes.error && insertRes.error.message?.includes('does not exist')) {
+        insertRes = await supabase.from('websites').insert(basePayload).select().single();
+      }
+
+      if (insertRes.error) throw insertRes.error;
 
       toast.success('Website saved');
+      const created = insertRes.data as Website | undefined;
       handleClose();
-      onSuccess();
+      onSuccess(created);
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : 'Failed to save website';
       toast.error(errorMessage);
@@ -189,7 +212,7 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="Website title (optional)"
+                placeholder="Auto-filled on profile if blank"
                 className="w-full min-h-[44px] pl-10 pr-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary transition-colors duration-state-change"
               />
             </div>
@@ -239,7 +262,7 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
 
           <div>
             <label htmlFor="add-description" className="block font-label text-label-md text-light-on-surface dark:text-dark-on-surface mb-1.5">
-              Description
+              Your Notes
             </label>
             <div className="relative">
               <FileText className="absolute left-3 top-3 h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
@@ -247,7 +270,7 @@ const AddWebsiteModal: React.FC<AddWebsiteModalProps> = ({
                 id="add-description"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="Add a note about this website..."
+                placeholder="Optional personal note about why you saved this..."
                 rows={3}
                 className="w-full pl-10 pr-3 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:border-light-primary dark:focus:border-dark-primary resize-none transition-colors duration-state-change"
               />

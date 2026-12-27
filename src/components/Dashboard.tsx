@@ -1,11 +1,14 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { supabase } from '../lib/supabase';
-import { searchWebsitesWithAI } from '../lib/gemini';
+import { runSpecializedSearch, recordSearchFeedback } from '../lib/gemini';
 import { smartSearch, buildVocabulary } from '../lib/smartSearch';
+import { normalizeClientUrl } from '../lib/url';
+import { checkProfileMigration } from '../lib/migrationCheck';
+import { enrichWebsiteById, enrichWebsitesBatch, checkLinksHealthBatch } from '../lib/enrichment';
 import { useAuth } from '../contexts/AuthContext';
 import { useReminders } from '../hooks/useReminders';
-import type { Website, Category } from '../types';
+import type { Website, Category, SearchMatch, SearchFilters, ParsedSearchIntent } from '../types';
 import WebsiteCard from './WebsiteCard';
 import SkeletonCard from './SkeletonCard';
 import SearchBar from './SearchBar';
@@ -36,6 +39,8 @@ import {
   ChevronDown,
   Check,
   Tag,
+  RefreshCw,
+  ShieldCheck,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 
@@ -96,6 +101,17 @@ const Dashboard: React.FC = () => {
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [searchSuggestion, setSearchSuggestion] = useState<string | null>(null);
   const [isAIModeEnabled, setIsAIModeEnabled] = useState(false);
+  const [searchFilters, setSearchFilters] = useState<SearchFilters>({});
+  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
+  const [searchAlternatives, setSearchAlternatives] = useState<SearchMatch[]>([]);
+  const [parsedIntent, setParsedIntent] = useState<ParsedSearchIntent | null>(null);
+  const [searchLogId, setSearchLogId] = useState<string | null>(null);
+  const [searchMeta, setSearchMeta] = useState<{ retrievalSource: string; latencyMs: number } | null>(null);
+  const [profileMigrationExists, setProfileMigrationExists] = useState<boolean | null>(null);
+  const [isBackfilling, setIsBackfilling] = useState(false);
+  const [backfillProgress, setBackfillProgress] = useState<{ done: number; total: number } | null>(null);
+  const [isCheckingLinks, setIsCheckingLinks] = useState(false);
+  const backfillAbortRef = useRef(false);
   const [visibleCount, setVisibleCount] = useState(24);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState('');
@@ -125,6 +141,7 @@ const Dashboard: React.FC = () => {
   useEffect(() => {
     if (user) {
       fetchWebsites();
+      checkProfileMigration(user.id).then(setProfileMigrationExists);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, refreshTrigger]);
@@ -206,19 +223,28 @@ const Dashboard: React.FC = () => {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [isToolsMenuOpen, isCategoryMenuOpen]);
 
-  // Debounced search
+  // Debounced search (runs in instant mode; specialized intent mode waits for Enter/Find)
   useEffect(() => {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
 
     if (isAIModeEnabled) {
+      if (!searchQuery.trim()) {
+        setActiveSearchQuery('');
+        setSearchMatches([]);
+        setSearchAlternatives([]);
+        setParsedIntent(null);
+        setSearchLogId(null);
+        setSearchMeta(null);
+        filterWebsites('', false, websites);
+      }
       return;
     }
 
     debounceTimerRef.current = setTimeout(() => {
       setActiveSearchQuery(searchQuery);
-      filterWebsites(searchQuery, undefined, websites);
+      filterWebsites(searchQuery, false, websites);
     }, 150);
 
     return () => {
@@ -229,10 +255,13 @@ const Dashboard: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchQuery, isAIModeEnabled, websites]);
 
-  // Filter when active search query, websites, or category changes
+  // Filter when active search query, websites, or category changes (skip re-running AI search on passive array refresh)
   useEffect(() => {
+    if (isAIModeEnabled && activeSearchQuery.trim()) {
+      return;
+    }
     if (dataLoaded && websites.length >= 0) {
-      filterWebsites(activeSearchQuery, undefined, websites);
+      filterWebsites(activeSearchQuery, false, websites);
     } else {
       setFilteredWebsites(websites);
     }
@@ -329,9 +358,15 @@ const Dashboard: React.FC = () => {
     }
   };
 
-  const filterWebsites = async (query?: string, forceAI?: boolean, websitesList?: Website[]) => {
+  const filterWebsites = async (
+    query?: string,
+    forceAI?: boolean,
+    websitesList?: Website[],
+    overrideFilters?: SearchFilters
+  ) => {
     const searchQueryToUse = query !== undefined ? query : activeSearchQuery;
     const useAI = forceAI !== undefined ? forceAI : isAIModeEnabled;
+    const filtersToUse = overrideFilters !== undefined ? overrideFilters : searchFilters;
     let filtered = websitesList || websites;
 
     if (selectedCategory !== 'all') {
@@ -349,14 +384,29 @@ const Dashboard: React.FC = () => {
         setIsSearchingAI(true);
         setSearchSuggestion(null);
         try {
-          filtered = await searchWebsitesWithAI(searchQueryToUse, filtered);
-          if (filtered.length === 0) {
-            toast('No semantic matches found');
-          }
+          const response = await runSpecializedSearch({
+            query: searchQueryToUse,
+            mode: 'specialized',
+            category: selectedCategory,
+            filters: filtersToUse,
+            websites: filtered,
+            limit: 10,
+          });
+          setSearchMatches(response.matches);
+          setSearchAlternatives(response.alternatives);
+          setParsedIntent(response.parsedIntent);
+          setSearchLogId(response.searchLogId);
+          setSearchMeta({ retrievalSource: response.retrievalSource, latencyMs: response.latencyMs });
+          filtered = response.matches.map((m) => m.website);
         } catch (error: unknown) {
-          console.error('AI search failed:', error);
-          const errorMessage = error instanceof Error ? error.message : 'AI search failed';
-          toast.error(`AI search failed: ${errorMessage}. Falling back to text search.`);
+          console.error('Specialized search failed:', error);
+          const errorMessage = error instanceof Error ? error.message : 'Intent search failed';
+          toast.error(`Intent search failed: ${errorMessage}. Showing local keyword matches.`);
+          setSearchMatches([]);
+          setSearchAlternatives([]);
+          setParsedIntent(null);
+          setSearchLogId(null);
+          setSearchMeta(null);
           const result = smartSearch(searchQueryToUse, filtered, vocabulary);
           filtered = result.websites;
           setSearchSuggestion(result.suggestion);
@@ -364,54 +414,169 @@ const Dashboard: React.FC = () => {
           setIsSearchingAI(false);
         }
       } else {
+        setSearchMatches([]);
+        setSearchAlternatives([]);
+        setParsedIntent(null);
+        setSearchLogId(null);
+        setSearchMeta(null);
         const result = smartSearch(searchQueryToUse, filtered, vocabulary);
         filtered = result.websites;
         setSearchSuggestion(result.suggestion);
       }
     } else {
       setSearchSuggestion(null);
+      setSearchMatches([]);
+      setSearchAlternatives([]);
+      setParsedIntent(null);
+      setSearchLogId(null);
+      setSearchMeta(null);
     }
 
     setFilteredWebsites(filtered);
+  };
+
+  const triggerBackgroundEnrich = async (websiteId?: string) => {
+    if (!websiteId || profileMigrationExists === false) return;
+    try {
+      const res = await enrichWebsiteById(websiteId, false);
+      if (res?.website) {
+        setWebsites((prev) => prev.map((w) => (w.id === res.id ? { ...w, ...res.website } : w)));
+      }
+    } catch {
+      // Non-blocking background enrichment
+    }
+  };
+
+  const handleBackfillProfiles = async () => {
+    if (isBackfilling) {
+      backfillAbortRef.current = true;
+      return;
+    }
+
+    const targets = websites.filter(
+      (w) => !w.enrichment_status || w.enrichment_status === 'pending' || w.enrichment_status === 'failed'
+    );
+    if (targets.length === 0) {
+      toast.success('All saved websites already have functional profiles');
+      return;
+    }
+
+    backfillAbortRef.current = false;
+    setIsBackfilling(true);
+    setBackfillProgress({ done: 0, total: targets.length });
+
+    let processed = 0;
+    try {
+      for (let i = 0; i < targets.length; i += 5) {
+        if (backfillAbortRef.current) {
+          toast('Profiling paused');
+          break;
+        }
+        const batchIds = targets.slice(i, i + 5).map((w) => w.id);
+        const res = await enrichWebsitesBatch(batchIds, false);
+        if (res.migrationRequired) {
+          setProfileMigrationExists(false);
+          toast.error('Apply the functional profile SQL migration in Supabase first');
+          break;
+        }
+        processed += res.results.length || batchIds.length;
+        setBackfillProgress({ done: Math.min(processed, targets.length), total: targets.length });
+      }
+      if (!backfillAbortRef.current) {
+        toast.success(`Profiled ${processed} websites for specialized search`);
+      }
+      await fetchWebsites();
+    } catch (error: unknown) {
+      toast.error(error instanceof Error ? error.message : 'Profiling interrupted');
+    } finally {
+      setIsBackfilling(false);
+      setBackfillProgress(null);
+    }
+  };
+
+  const handleCheckLinksHealth = async () => {
+    if (isCheckingLinks || websites.length === 0) return;
+    setIsToolsMenuOpen(false);
+    setIsCheckingLinks(true);
+    try {
+      const sorted = [...websites]
+        .sort((a, b) => {
+          const aTime = a.last_checked_at ? new Date(a.last_checked_at).getTime() : 0;
+          const bTime = b.last_checked_at ? new Date(b.last_checked_at).getTime() : 0;
+          return aTime - bTime;
+        })
+        .slice(0, 10);
+
+      const results = await checkLinksHealthBatch(sorted.map((w) => w.id));
+      const broken = results.filter((r) => typeof r.httpStatus === 'number' && r.httpStatus >= 400).length;
+      toast.success(
+        broken > 0
+          ? `Checked ${results.length} links (${broken} returned HTTP 4xx/5xx)`
+          : `Checked ${results.length} links: all reachable`
+      );
+      await fetchWebsites();
+    } catch (error: unknown) {
+      toast.error(error instanceof Error ? error.message : 'Link health check failed');
+    } finally {
+      setIsCheckingLinks(false);
+    }
   };
 
   const handleQuickCapture = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !quickUrl.trim() || isQuickSaving) return;
 
-    let processedUrl = quickUrl.trim();
-    if (!processedUrl.startsWith('http://') && !processedUrl.startsWith('https://')) {
-      processedUrl = 'https://' + processedUrl;
+    const norm = normalizeClientUrl(quickUrl);
+    if (!norm.valid) {
+      toast.error(norm.error || 'Enter a valid URL (for example, https://coolify.io)');
+      return;
     }
 
-    let urlObj: URL;
-    try {
-      urlObj = new URL(processedUrl);
-      if (!urlObj.hostname.includes('.')) {
-        throw new Error('Invalid domain');
-      }
-    } catch {
-      toast.error('Enter a valid URL (for example, https://coolify.io)');
+    const duplicate = websites.find((w) => {
+      if (w.canonical_url && w.canonical_url === norm.canonicalUrl) return true;
+      const wNorm = normalizeClientUrl(w.url);
+      return wNorm.valid && wNorm.canonicalUrl === norm.canonicalUrl;
+    });
+    if (duplicate) {
+      toast(`Already saved as "${duplicate.title}"`);
+      setSelectedWebsite(duplicate);
+      setQuickUrl('');
       return;
     }
 
     setIsQuickSaving(true);
     try {
+      const urlObj = new URL(norm.url);
       const derivedTitle = deriveTitleFromUrl(urlObj);
-      const { error } = await supabase.from('websites').insert({
-        url: processedUrl,
+      const baseRecord = {
+        url: norm.url,
         title: derivedTitle,
         category: 'Recently Added',
         description: null,
         user_id: user.id,
-        favicon: `https://www.google.com/s2/favicons?domain=${urlObj.hostname}&sz=32`,
-      });
+        favicon: `https://www.google.com/s2/favicons?domain=${norm.domain}&sz=32`,
+      };
 
-      if (error) throw error;
+      const extendedRecord = {
+        ...baseRecord,
+        canonical_url: norm.canonicalUrl,
+        domain: norm.domain,
+        enrichment_status: 'pending',
+      };
+
+      let insertRes = await supabase.from('websites').insert(extendedRecord).select().single();
+      if (insertRes.error && insertRes.error.message?.includes('does not exist')) {
+        insertRes = await supabase.from('websites').insert(baseRecord).select().single();
+      }
+
+      if (insertRes.error) throw insertRes.error;
 
       setQuickUrl('');
-      toast.success(`Saved ${derivedTitle} to Recently Added`);
-      fetchWebsites();
+      toast.success(`Saved ${derivedTitle}. Profiling site...`);
+      await fetchWebsites();
+      if (insertRes.data?.id) {
+        void triggerBackgroundEnrich(insertRes.data.id);
+      }
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : 'Failed to save URL';
       toast.error(errorMessage);
@@ -469,14 +634,23 @@ const Dashboard: React.FC = () => {
 
   const shouldSeparatePinned = selectedCategory !== 'Favorites' && selectedCategory !== 'Reminders' && viewMode !== 'graph';
   const hasActiveSearch = activeSearchQuery.trim().length > 0;
+  const isShowingSpecializedResults = hasActiveSearch && isAIModeEnabled && searchMatches.length + searchAlternatives.length > 0;
 
   const pinnedWebsites = shouldSeparatePinned && !hasActiveSearch ? filteredWebsites.filter(w => w.is_pinned) : [];
   const otherWebsites = shouldSeparatePinned && !hasActiveSearch ? filteredWebsites.filter(w => !w.is_pinned) : filteredWebsites;
 
   const searchResultIds = new Set(filteredWebsites.map(w => w.id));
-  const nonMatchingWebsites = hasActiveSearch && viewMode !== 'graph'
+  const nonMatchingWebsites = hasActiveSearch && !isAIModeEnabled && viewMode !== 'graph'
     ? websites.filter(w => !searchResultIds.has(w.id) && (selectedCategory === 'all' || w.category === selectedCategory))
     : [];
+
+  const pendingProfileCount = useMemo(
+    () =>
+      websites.filter(
+        (w) => !w.enrichment_status || w.enrichment_status === 'pending' || w.enrichment_status === 'failed'
+      ).length,
+    [websites]
+  );
 
   const handleTogglePin = async (website: Website) => {
     try {
@@ -519,7 +693,31 @@ const Dashboard: React.FC = () => {
     setActiveSearchQuery(query);
     filterWebsites(query, isAIModeEnabled, websites);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchQuery, isAIModeEnabled, websites]);
+  }, [searchQuery, isAIModeEnabled, websites, searchFilters, selectedCategory]);
+
+  const handleFiltersChange = (nextFilters: SearchFilters) => {
+    setSearchFilters(nextFilters);
+    if (isAIModeEnabled && searchQuery.trim()) {
+      setActiveSearchQuery(searchQuery.trim());
+      filterWebsites(searchQuery.trim(), true, websites, nextFilters);
+    }
+  };
+
+  const handleSearchResultClick = (websiteId: string) => {
+    if (searchLogId) {
+      void recordSearchFeedback({ searchLogId, clickedWebsiteId: websiteId });
+    }
+  };
+
+  const handleSearchFeedback = (websiteId: string, score: 1 | -1) => {
+    if (searchLogId) {
+      void recordSearchFeedback({
+        searchLogId,
+        clickedWebsiteId: websiteId,
+        feedbackScore: score,
+      });
+    }
+  };
 
   const recentlyAddedCount = websites.filter(website => website.category === 'Recently Added').length;
   const starredCount = websites.filter(website => website.is_pinned).length;
@@ -813,6 +1011,41 @@ const Dashboard: React.FC = () => {
                     <FolderCog className="h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
                     <span>Manage Categories</span>
                   </button>
+
+                  {profileMigrationExists && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setIsToolsMenuOpen(false);
+                          void handleBackfillProfiles();
+                        }}
+                        className="w-full text-left px-gutter-sm py-2 rounded-md font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high flex items-center justify-between gap-gutter-sm"
+                      >
+                        <span className="flex items-center gap-gutter-sm">
+                          <RefreshCw className={`h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant ${isBackfilling ? 'animate-spin' : ''}`} aria-hidden="true" />
+                          <span>{isBackfilling ? 'Pause Profiling' : 'Profile Unanalyzed Sites'}</span>
+                        </span>
+                        {pendingProfileCount > 0 && (
+                          <span className="font-mono text-mono-sm text-light-tertiary dark:text-dark-tertiary tabular-nums">
+                            {pendingProfileCount}
+                          </span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isCheckingLinks}
+                        onClick={() => void handleCheckLinksHealth()}
+                        className="w-full text-left px-gutter-sm py-2 rounded-md font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high flex items-center gap-gutter-sm disabled:opacity-45"
+                      >
+                        <ShieldCheck className="h-4 w-4 text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
+                        <span>{isCheckingLinks ? 'Checking Links...' : 'Check Link Health'}</span>
+                      </button>
+                    </>
+                  )}
 
                   <button
                     type="button"
@@ -1165,15 +1398,15 @@ const Dashboard: React.FC = () => {
                 </div>
 
                 {/* Right: Search + Add Website + Grid/List */}
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-gutter-sm lg:shrink-0">
-                  <div className="w-full sm:w-72 lg:w-80">
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-start gap-gutter-sm lg:shrink-0">
+                  <div className="w-full sm:w-80 lg:w-96">
                     <SearchBar
                       ref={searchInputRef}
                       value={searchQuery}
                       onChange={setSearchQuery}
                       onSearch={handleSearch}
                       isSearchingAI={isSearchingAI}
-                      placeholder="Filter or ask AI..."
+                      placeholder="Filter or describe what you need..."
                       suggestion={searchSuggestion}
                       onSuggestionClick={(suggestion) => {
                         setSearchQuery(suggestion);
@@ -1181,7 +1414,17 @@ const Dashboard: React.FC = () => {
                         filterWebsites(suggestion, false, websites);
                       }}
                       isAIModeEnabled={isAIModeEnabled}
-                      onAIModeToggle={() => setIsAIModeEnabled(!isAIModeEnabled)}
+                      onAIModeToggle={() => {
+                        const next = !isAIModeEnabled;
+                        setIsAIModeEnabled(next);
+                        if (next && searchQuery.trim()) {
+                          setActiveSearchQuery(searchQuery.trim());
+                          void filterWebsites(searchQuery.trim(), true, websites);
+                        }
+                      }}
+                      filters={searchFilters}
+                      onFiltersChange={handleFiltersChange}
+                      parsedIntent={parsedIntent}
                     />
                   </div>
 
@@ -1236,12 +1479,39 @@ const Dashboard: React.FC = () => {
                 </div>
               </div>
 
-              {/* Compact Stream Meta Row */}
+              {/* Compact Stream Meta Row & Profiling Action */}
+              {profileMigrationExists === false && !hasActiveSearch && (
+                <div className="rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant px-gutter-md py-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm">
+                  <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    Database upgrade pending: run <code className="font-mono text-mono-sm">supabase/migrations/20261228000000_baseline_and_functional_profiles.sql</code> in Supabase SQL Editor to enable pgvector hybrid search and functional profiling.
+                  </p>
+                </div>
+              )}
+
+              {profileMigrationExists && pendingProfileCount > 0 && !hasActiveSearch && (
+                <div className="rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant px-gutter-md py-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm">
+                  <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                    {isBackfilling && backfillProgress
+                      ? `Profiling library for intent search: ${backfillProgress.done} of ${backfillProgress.total} analyzed`
+                      : `${pendingProfileCount} saved website${pendingProfileCount === 1 ? '' : 's'} not profiled yet for functional search.`}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleBackfillProfiles()}
+                    className="inline-flex items-center gap-1.5 min-h-[36px] px-gutter-md py-1 rounded-md bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm hover:opacity-90 transition-opacity duration-state-change"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${isBackfilling ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    <span>{isBackfilling ? 'Pause' : `Profile ${pendingProfileCount}`}</span>
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
                 <div className="flex flex-wrap items-center gap-gutter-sm">
                   <p className="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
                     {filteredWebsites.length} website{filteredWebsites.length !== 1 ? 's' : ''}
                     {selectedCategory !== 'all' ? ` in ${selectedCategory === 'Favorites' ? 'Starred' : selectedCategory}` : ''}
+                    {searchMeta && hasActiveSearch && isAIModeEnabled ? ` · ${searchMeta.latencyMs}ms` : ''}
                     {!dataLoaded ? ' (loading...)' : ''}
                   </p>
                   {selectedCategory !== 'all' && (
@@ -1275,12 +1545,12 @@ const Dashboard: React.FC = () => {
                     <SkeletonCard key={i} viewMode={viewMode} />
                   ))}
                 </div>
-              ) : filteredWebsites.length === 0 ? (
+              ) : filteredWebsites.length === 0 && !isShowingSpecializedResults ? (
                 <div className="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-xl text-center">
                   <Grid className="h-8 w-8 mx-auto mb-gutter-md text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true" />
                   <h2 className="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface mb-1">
                     {activeSearchQuery
-                      ? 'No matching websites'
+                      ? 'No matching websites in your archive'
                       : selectedCategory === 'Favorites'
                         ? 'No starred websites yet'
                         : selectedCategory !== 'all'
@@ -1289,7 +1559,9 @@ const Dashboard: React.FC = () => {
                   </h2>
                   <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant mb-gutter-lg max-w-md mx-auto">
                     {activeSearchQuery
-                      ? 'Try different keywords, or enable AI Semantic search to match by meaning.'
+                      ? (isAIModeEnabled
+                          ? 'None of your saved websites match those requirements. Try broadening constraints or running Instant Filter.'
+                          : 'Try different keywords, or switch to Intent search to describe what the site does.')
                       : selectedCategory === 'Favorites'
                         ? 'Star important bookmarks from your library to pin them here.'
                         : selectedCategory !== 'all'
@@ -1298,16 +1570,41 @@ const Dashboard: React.FC = () => {
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-gutter-sm">
                     {activeSearchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSearchQuery('');
-                          setActiveSearchQuery('');
-                        }}
-                        className="min-h-[44px] px-gutter-md py-gutter-sm rounded-md bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-md hover:opacity-90"
-                      >
-                        Clear Search
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery('');
+                            setActiveSearchQuery('');
+                          }}
+                          className="min-h-[44px] px-gutter-md py-gutter-sm rounded-md bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-md hover:opacity-90"
+                        >
+                          Clear Search
+                        </button>
+                        {!isAIModeEnabled ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsAIModeEnabled(true);
+                              void filterWebsites(activeSearchQuery, true, websites);
+                            }}
+                            className="min-h-[44px] px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-high dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-md hover:border-light-outline dark:hover:border-dark-outline"
+                          >
+                            Try Intent Search
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsAIModeEnabled(false);
+                              void filterWebsites(activeSearchQuery, false, websites);
+                            }}
+                            className="min-h-[44px] px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-high dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-md hover:border-light-outline dark:hover:border-dark-outline"
+                          >
+                            Try Keyword Filter
+                          </button>
+                        )}
+                      </>
                     )}
                     {!activeSearchQuery && selectedCategory !== 'all' && (
                       <button
@@ -1334,8 +1631,56 @@ const Dashboard: React.FC = () => {
                 </div>
               ) : (
                 <div className="space-y-gutter-xl animate-fade-in">
-                  {/* Search Results */}
-                  {hasActiveSearch && filteredWebsites.length > 0 && (
+                  {/* Specialized Intent Search Results */}
+                  {hasActiveSearch && isAIModeEnabled && searchMatches.length > 0 && (
+                    <div className="space-y-gutter-sm">
+                      <h2 className="font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                        Best Matches ({searchMatches.length})
+                      </h2>
+                      <div className={viewMode === 'grid' ? 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-gutter-md items-stretch' : 'space-y-gutter-sm'}>
+                        {searchMatches.slice(0, visibleCount).map((match) => (
+                          <WebsiteCard
+                            key={match.id}
+                            website={match.website}
+                            viewMode={viewMode}
+                            onDelete={handleDeleteWebsite}
+                            onView={handleViewWebsite}
+                            onTogglePin={handleTogglePin}
+                            matchInfo={match}
+                            onResultClick={handleSearchResultClick}
+                            onFeedback={handleSearchFeedback}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Closest Alternatives from Intent Search */}
+                  {hasActiveSearch && isAIModeEnabled && searchAlternatives.length > 0 && (
+                    <div className="pt-gutter-md border-t border-light-outline-variant dark:border-dark-outline-variant space-y-gutter-sm">
+                      <h2 className="font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                        Closest Alternatives in Your Archive ({searchAlternatives.length})
+                      </h2>
+                      <div className={viewMode === 'grid' ? 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-gutter-md items-stretch' : 'space-y-gutter-sm'}>
+                        {searchAlternatives.map((alt) => (
+                          <WebsiteCard
+                            key={alt.id}
+                            website={alt.website}
+                            viewMode={viewMode}
+                            onDelete={handleDeleteWebsite}
+                            onView={handleViewWebsite}
+                            onTogglePin={handleTogglePin}
+                            matchInfo={alt}
+                            onResultClick={handleSearchResultClick}
+                            onFeedback={handleSearchFeedback}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Instant Filter Search Results */}
+                  {hasActiveSearch && !isAIModeEnabled && filteredWebsites.length > 0 && (
                     <div className="space-y-gutter-sm">
                       <h2 className="font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
                         Search Results ({filteredWebsites.length})
@@ -1484,9 +1829,15 @@ const Dashboard: React.FC = () => {
           setIsAddModalOpen(false);
           setAddModalInitialUrl('');
         }}
-        onSuccess={fetchWebsites}
+        onSuccess={(createdWebsite) => {
+          void fetchWebsites();
+          if (createdWebsite?.id) {
+            void triggerBackgroundEnrich(createdWebsite.id);
+          }
+        }}
         categories={categories.map(c => c.name)}
         initialUrl={addModalInitialUrl}
+        existingWebsites={websites}
       />
 
       {/* Website Details Modal */}

@@ -1,12 +1,8 @@
-import { createClient } from '@supabase/supabase-js';
+import { applyCors, createServiceSupabaseClient, getSupabaseConfig } from './_lib/supabase.js';
+import { normalizeUrl } from './_lib/url.js';
 
 export default async function handler(req, res) {
-  // Allow simple navigations
-  const origin = req.headers?.origin || '*';
-  res.setHeader('Access-Control-Allow-Origin', origin);
-  res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  applyCors(req, res, 'GET, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -20,9 +16,9 @@ export default async function handler(req, res) {
 
   try {
     const { url, title, category, email, secret } = req.query || {};
+    const { extensionSecret } = getSupabaseConfig();
 
-    const requiredSecret = process.env.EXTENSION_SECRET;
-    if (requiredSecret && secret !== requiredSecret) {
+    if (extensionSecret && secret !== extensionSecret) {
       respondHtml(res, 401, 'Unauthorized: secret mismatch. Pass ?secret=YOUR_SECRET');
       return;
     }
@@ -32,39 +28,29 @@ export default async function handler(req, res) {
       return;
     }
 
-    const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
-    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-    if (!supabaseUrl) {
-      respondHtml(res, 500, 'Server not configured: SUPABASE_URL missing');
-      return;
-    }
-    if (!serviceKey) {
-      respondHtml(res, 500, 'Server not configured: SUPABASE_SERVICE_ROLE_KEY missing');
+    const norm = normalizeUrl(String(url));
+    if (!norm.valid) {
+      respondHtml(res, 400, norm.error || 'Invalid URL');
       return;
     }
 
-    const supabase = createClient(supabaseUrl, serviceKey);
+    const supabase = createServiceSupabaseClient();
+    if (!supabase) {
+      respondHtml(res, 500, 'Server not configured: SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY missing');
+      return;
+    }
 
-    // Resolve user id
-    let resolvedUserId = undefined;
     if (!email) {
       respondHtml(res, 400, 'Missing email (add &email=YOUR_EMAIL)');
       return;
     }
-    try {
-      const { data, error } = await supabase
-        .from('auth.users')
-        .select('id')
-        .eq('email', String(email))
-        .limit(1)
-        .maybeSingle();
-      if (error) {
-        respondHtml(res, 500, `User lookup failed: ${error.message}`);
-        return;
-      }
-      resolvedUserId = data?.id;
-    } catch (e) {
-      respondHtml(res, 500, `User lookup exception: ${e?.message || e}`);
+
+    const { data: resolvedUserId, error: lookupError } = await supabase.rpc('get_user_id_by_email', {
+      user_email: String(email),
+    });
+
+    if (lookupError) {
+      respondHtml(res, 500, `User lookup failed: ${lookupError.message}`);
       return;
     }
 
@@ -73,22 +59,32 @@ export default async function handler(req, res) {
       return;
     }
 
-    const safeUrl = String(url);
-    const safeTitle = (title ? String(title) : safeUrl).slice(0, 500);
+    const safeTitle = (title ? String(title) : norm.domain).slice(0, 500);
     const safeCategory = (category ? String(category) : 'Uncategorized').slice(0, 100);
 
-    const { error } = await supabase.from('websites').insert({
-      url: safeUrl,
+    const baseRecord = {
+      url: norm.url,
       title: safeTitle,
       category: safeCategory,
       description: null,
-      favicon: null,
+      favicon: `https://www.google.com/s2/favicons?domain=${norm.domain}&sz=32`,
       user_id: resolvedUserId,
       created_at: new Date().toISOString(),
+    };
+
+    let insertResult = await supabase.from('websites').insert({
+      ...baseRecord,
+      canonical_url: norm.canonicalUrl,
+      domain: norm.domain,
+      enrichment_status: 'pending',
     });
 
-    if (error) {
-      respondHtml(res, 500, `Save failed: ${error.message}`);
+    if (insertResult.error && insertResult.error.message?.includes('does not exist')) {
+      insertResult = await supabase.from('websites').insert(baseRecord);
+    }
+
+    if (insertResult.error) {
+      respondHtml(res, 500, `Save failed: ${insertResult.error.message}`);
       return;
     }
 
@@ -99,13 +95,23 @@ export default async function handler(req, res) {
 }
 
 function respondHtml(res, status, message) {
-  res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8').end(`<!doctype html><html><body style="font-family:system-ui;padding:16px;">${escapeHtml(message)}</body></html>`);
+  res
+    .status(status)
+    .setHeader('Content-Type', 'text/html; charset=utf-8')
+    .end(`<!doctype html><html><body style="font-family:system-ui;padding:16px;">${escapeHtml(message)}</body></html>`);
 }
 
 function respondHtmlAutoClose(res, status, message) {
-  res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8').end(`<!doctype html><html><body style="font-family:system-ui;padding:16px;">${escapeHtml(message)}<script>setTimeout(()=>window.close(),1000);</script></body></html>`);
+  res
+    .status(status)
+    .setHeader('Content-Type', 'text/html; charset=utf-8')
+    .end(
+      `<!doctype html><html><body style="font-family:system-ui;padding:16px;">${escapeHtml(
+        message
+      )}<script>setTimeout(()=>window.close(),1000);</script></body></html>`
+    );
 }
 
 function escapeHtml(str) {
-  return String(str).replace(/[&<>\"]/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[s]));
+  return String(str).replace(/[&<>"]/g, (s) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[s]));
 }

@@ -1,38 +1,60 @@
-// Configuration and state management
 let config = {
   dashboardUrl: null,
   userEmail: null,
-  userPassword: null,
   userId: null,
-  extensionSecret: null
+  accessToken: null,
+  refreshToken: null,
+  tokenExpiresAt: null,
+  extensionSecret: null,
 };
 
-// Load configuration from storage
 async function loadConfig() {
-  const result = await chrome.storage.sync.get(['dashboardUrl', 'userEmail', 'userPassword', 'userId', 'extensionSecret']);
+  const result = await chrome.storage.sync.get([
+    'dashboardUrl',
+    'userEmail',
+    'userId',
+    'accessToken',
+    'refreshToken',
+    'tokenExpiresAt',
+    'extensionSecret',
+    'userPassword',
+  ]);
+
+  // Scrub any legacy plaintext password from sync storage immediately.
+  if (result.userPassword) {
+    await chrome.storage.sync.remove(['userPassword']);
+  }
+
   config = {
     dashboardUrl: result.dashboardUrl || null,
     userEmail: result.userEmail || null,
-    userPassword: result.userPassword || null,
     userId: result.userId || null,
-    extensionSecret: result.extensionSecret || null
+    accessToken: result.accessToken || null,
+    refreshToken: result.refreshToken || null,
+    tokenExpiresAt: result.tokenExpiresAt || null,
+    extensionSecret: result.extensionSecret || null,
   };
 
-  return config.dashboardUrl && config.userEmail && config.userPassword;
+  return Boolean(config.dashboardUrl && config.userEmail && (config.accessToken || config.refreshToken));
 }
 
-// Save configuration to storage
 async function saveConfig() {
-  await chrome.storage.sync.set(config);
+  await chrome.storage.sync.set({
+    dashboardUrl: config.dashboardUrl,
+    userEmail: config.userEmail,
+    userId: config.userId,
+    accessToken: config.accessToken,
+    refreshToken: config.refreshToken,
+    tokenExpiresAt: config.tokenExpiresAt,
+    extensionSecret: config.extensionSecret,
+  });
 }
 
-// Get current tab information
 async function getCurrentTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   return tab;
 }
 
-// Get favicon URL
 function getFaviconUrl(url) {
   try {
     const domain = new URL(url).hostname;
@@ -42,8 +64,6 @@ function getFaviconUrl(url) {
   }
 }
 
-// Fetches all bookmarks from the browser and flattens them into a simple list.
-// Only leaf nodes with a URL are returned.
 async function fetchAllBookmarks() {
   return new Promise((resolve) => {
     try {
@@ -53,14 +73,12 @@ async function fetchAllBookmarks() {
         function walk(nodes) {
           for (const node of nodes) {
             if (node.url) {
-              // Leaf node: this is an actual bookmark
               results.push({
                 id: node.id,
                 title: node.title || node.url,
                 url: node.url,
               });
             } else if (node.children && node.children.length > 0) {
-              // Folder: recurse into children
               walk(node.children);
             }
           }
@@ -76,11 +94,8 @@ async function fetchAllBookmarks() {
   });
 }
 
-// Keep bookmarks in memory between "Import" and "Confirm"
 let fetchedBookmarks = [];
 
-// Renders a very simple text preview into #bookmarksPreview.
-// For V1 we just show title + URL and maybe limit number.
 function renderBookmarksPreview(bookmarks) {
   const container = document.getElementById('bookmarksPreview');
   if (!container) return;
@@ -92,7 +107,7 @@ function renderBookmarksPreview(bookmarks) {
     return;
   }
 
-  const maxToShow = 50; // keep UI light; still importing all on confirm
+  const maxToShow = 50;
   const list = document.createElement('ul');
   list.style.listStyle = 'none';
   list.style.padding = '0';
@@ -102,7 +117,6 @@ function renderBookmarksPreview(bookmarks) {
     const li = document.createElement('li');
     li.style.marginBottom = '6px';
 
-    // Title in bold, URL on next line, both readable
     const titleEl = document.createElement('div');
     titleEl.style.fontWeight = '500';
     titleEl.style.fontSize = '12px';
@@ -115,7 +129,6 @@ function renderBookmarksPreview(bookmarks) {
 
     li.appendChild(titleEl);
     li.appendChild(urlEl);
-
     list.appendChild(li);
   });
 
@@ -129,7 +142,6 @@ function renderBookmarksPreview(bookmarks) {
   }
 }
 
-// Show status message
 function showStatus(message, type = 'success') {
   const statusEl = document.getElementById('status');
   statusEl.textContent = message;
@@ -143,17 +155,80 @@ function showStatus(message, type = 'success') {
   }
 }
 
-// Auto-categorize based on URL (simplified - always returns 'Recently Added')
-function autoCategorize(url) {
-  // Always return 'Recently Added' for the temporary fix
-  return 'Recently Added';
+async function ensureAccessToken() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (config.accessToken && (!config.tokenExpiresAt || config.tokenExpiresAt - 60 > nowSec)) {
+    return config.accessToken;
+  }
+
+  if (config.refreshToken) {
+    const response = await fetch(`${config.dashboardUrl}/api/auth-user`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(config.extensionSecret ? { 'x-extension-secret': config.extensionSecret } : {}),
+      },
+      body: JSON.stringify({ refreshToken: config.refreshToken }),
+    });
+
+    if (response.ok) {
+      const result = await response.json();
+      if (result.success && result.session?.access_token) {
+        config.accessToken = result.session.access_token;
+        config.refreshToken = result.session.refresh_token || config.refreshToken;
+        config.tokenExpiresAt = result.session.expires_at || null;
+        config.userId = result.user?.id || config.userId;
+        await saveConfig();
+        return config.accessToken;
+      }
+    }
+  }
+
+  throw new Error('Session expired. Please sign in again in extension settings.');
 }
 
-// Fetch categories from API
+async function signInWithCredentials(dashboardUrl, email, password, extensionSecret) {
+  const response = await fetch(`${dashboardUrl}/api/auth-user`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(extensionSecret ? { 'x-extension-secret': extensionSecret } : {}),
+    },
+    body: JSON.stringify({ email, password }),
+  });
+
+  if (!response.ok) {
+    let errorText = 'Authentication failed';
+    try {
+      const errorData = await response.json();
+      errorText = errorData.error || errorText;
+    } catch {
+      errorText = `HTTP ${response.status}: ${response.statusText}`;
+    }
+    throw new Error(errorText);
+  }
+
+  const result = await response.json();
+  if (!result.success || !result.user || !result.session?.access_token) {
+    throw new Error('Server did not return a valid session token');
+  }
+  return result;
+}
+
+async function buildAuthHeaders() {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = await ensureAccessToken();
+  headers.Authorization = `Bearer ${token}`;
+  if (config.extensionSecret) {
+    headers['x-extension-secret'] = config.extensionSecret;
+  }
+  return headers;
+}
+
 async function fetchCategories() {
   try {
-    const userId = config.userId || await authenticateUser();
-    const response = await fetch(`${config.dashboardUrl}/api/categories?userId=${userId}`);
+    const headers = await buildAuthHeaders();
+    const response = await fetch(`${config.dashboardUrl}/api/categories`, { headers });
     if (!response.ok) {
       throw new Error('Failed to fetch categories');
     }
@@ -165,7 +240,6 @@ async function fetchCategories() {
   }
 }
 
-// Populate category dropdown
 async function populateCategoryDropdown() {
   const selectEl = document.getElementById('categorySelect');
   const newCatContainer = document.getElementById('newCategoryContainer');
@@ -174,17 +248,14 @@ async function populateCategoryDropdown() {
 
   try {
     const categories = await fetchCategories();
-
     selectEl.innerHTML = '';
 
-    // Add default option
     const defaultOpt = document.createElement('option');
     defaultOpt.value = 'Recently Added';
-    defaultOpt.textContent = '📝 Recently Added';
+    defaultOpt.textContent = 'Recently Added';
     selectEl.appendChild(defaultOpt);
 
-    // Add existing categories
-    categories.forEach(cat => {
+    categories.forEach((cat) => {
       if (cat.name !== 'Recently Added') {
         const opt = document.createElement('option');
         opt.value = cat.name;
@@ -193,13 +264,11 @@ async function populateCategoryDropdown() {
       }
     });
 
-    // Add "Create New" option
     const createOpt = document.createElement('option');
     createOpt.value = '__create_new__';
-    createOpt.textContent = '➕ Create New Category';
+    createOpt.textContent = '+ Create New Category';
     selectEl.appendChild(createOpt);
 
-    // Handle change event
     selectEl.addEventListener('change', () => {
       if (selectEl.value === '__create_new__') {
         newCatContainer.style.display = 'block';
@@ -208,97 +277,38 @@ async function populateCategoryDropdown() {
         newCatContainer.style.display = 'none';
       }
     });
-
   } catch (error) {
     console.error('Failed to populate categories:', error);
-    selectEl.innerHTML = '<option value="Recently Added">📝 Recently Added</option>';
+    selectEl.innerHTML = '<option value="Recently Added">Recently Added</option>';
   }
 }
 
-// Authenticate user and get user ID
-async function authenticateUser() {
-  if (config.userId) {
-    return config.userId; // Already have user ID
-  }
-
-  try {
-    const response = await fetch(`${config.dashboardUrl}/api/auth-user`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(config.extensionSecret ? { 'x-extension-secret': config.extensionSecret } : {})
-      },
-      body: JSON.stringify({
-        email: config.userEmail,
-        password: config.userPassword
-      })
-    });
-
-    if (!response.ok) {
-      let errorText = 'Authentication failed';
-      try {
-        const errorData = await response.json();
-        errorText = errorData.error || errorText;
-      } catch {
-        errorText = `HTTP ${response.status}: ${response.statusText}`;
-      }
-      throw new Error(errorText);
-    }
-
-    const result = await response.json();
-    if (result.success && result.user) {
-      config.userId = result.user.id;
-      await saveConfig(); // Save the user ID for future use
-      return config.userId;
-    } else {
-      throw new Error('Invalid authentication response');
-    }
-  } catch (error) {
-    console.error('Authentication failed:', error);
-    throw error;
-  }
-}
-
-
-// Save tab to database via API
 async function saveTabToDatabase(tabData) {
-  try {
-    // First authenticate to get user ID
-    const userId = await authenticateUser();
+  const headers = await buildAuthHeaders();
+  const response = await fetch(`${config.dashboardUrl}/api/save-tab`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      ...tabData,
+      autoEnrich: true,
+    }),
+  });
 
-    const response = await fetch(`${config.dashboardUrl}/api/save-tab`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(config.extensionSecret ? { 'x-extension-secret': config.extensionSecret } : {})
-      },
-      body: JSON.stringify({
-        ...tabData,
-        userId: userId,
-        userEmail: config.userEmail
-      })
-    });
-
-    if (!response.ok) {
-      let errorText = 'Failed to save';
-      try {
-        const errorData = await response.json();
-        errorText = errorData.error || errorText;
-      } catch {
-        errorText = `HTTP ${response.status}: ${response.statusText}`;
-      }
-      throw new Error(errorText);
+  if (!response.ok) {
+    let errorText = 'Failed to save';
+    try {
+      const errorData = await response.json();
+      errorText = errorData.error || errorText;
+    } catch {
+      errorText = `HTTP ${response.status}: ${response.statusText}`;
     }
-
-    const result = await response.json();
-    return { success: true, data: result };
-  } catch (error) {
-    console.error('Failed to save tab:', error);
-    throw error;
+    throw new Error(errorText);
   }
+
+  const result = await response.json();
+  return { success: true, data: result };
 }
 
-// Apply dark mode class
 function applyDarkMode() {
   const isDarkMode = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   if (isDarkMode) {
@@ -307,16 +317,13 @@ function applyDarkMode() {
     document.body.classList.remove('dark');
   }
 
-  // Listen for changes
   if (window.matchMedia) {
     const darkModeQuery = window.matchMedia('(prefers-color-scheme: dark)');
     darkModeQuery.addEventListener('change', applyDarkMode);
   }
 }
 
-// Initialize popup
 async function initPopup() {
-  // Apply dark mode first
   applyDarkMode();
 
   const isConfigured = await loadConfig();
@@ -325,28 +332,21 @@ async function initPopup() {
     document.getElementById('saveSection').style.display = 'none';
     document.getElementById('configSection').style.display = 'block';
 
-    // Load saved values if they exist
     if (config.dashboardUrl) {
       document.getElementById('dashboardUrl').value = config.dashboardUrl;
     }
     if (config.userEmail) {
       document.getElementById('userEmail').value = config.userEmail;
     }
-    if (config.userPassword) {
-      document.getElementById('userPassword').value = config.userPassword;
-    }
     if (config.extensionSecret) {
       document.getElementById('extensionSecret').value = config.extensionSecret;
     }
-
     return;
   }
 
-  // Load current tab information
   try {
     const tab = await getCurrentTab();
 
-    // Set tab title (editable)
     const titleInput = document.createElement('input');
     titleInput.type = 'text';
     titleInput.value = tab.title || 'Untitled';
@@ -362,44 +362,30 @@ async function initPopup() {
       outline: none;
       font-family: 'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     `;
-
-    // Apply color based on dark mode - check if body has dark class
-    const updateTitleColor = () => {
-      titleInput.style.color = '#e8eaed';
-    };
-
-    // Set initial color
-    updateTitleColor();
-
-    // Update color when dark mode changes
-    const observer = new MutationObserver(updateTitleColor);
-    observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    titleInput.style.color = '#e8eaed';
 
     const titleElement = document.getElementById('tabTitle');
     titleElement.innerHTML = '';
     titleElement.style.minHeight = '20px';
     titleElement.appendChild(titleInput);
 
-    // Set tab URL (display only)
     document.getElementById('tabUrl').textContent = tab.url;
 
-    // Set favicon
     const favicon = getFaviconUrl(tab.url);
     if (favicon) {
       const favEl = document.getElementById('tabFavicon');
-      favEl.addEventListener('error', () => { favEl.style.display = 'none'; }, { once: true });
+      favEl.addEventListener('error', () => {
+        favEl.style.display = 'none';
+      }, { once: true });
       favEl.src = favicon;
     }
-
   } catch (error) {
     console.error('Failed to load tab info:', error);
     showStatus('Failed to load tab information', 'error');
   }
 
-  // Populate category dropdown
   await populateCategoryDropdown();
 
-  // Wire up bookmark import controls after base UI is ready
   const importBtn = document.getElementById('importBookmarks');
   const confirmBtn = document.getElementById('confirmImport');
   const confirmContainer = document.getElementById('confirmImportContainer');
@@ -438,17 +424,11 @@ async function initPopup() {
       confirmBtn.textContent = 'Importing...';
 
       try {
-        // Reuse existing authentication helper to get user ID
-        const userId = await authenticateUser();
-
+        const headers = await buildAuthHeaders();
         const response = await fetch(`${config.dashboardUrl}/api/import-bookmarks`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(config.extensionSecret ? { 'x-extension-secret': config.extensionSecret } : {}),
-          },
+          headers,
           body: JSON.stringify({
-            userId,
             bookmarks: fetchedBookmarks.map((bm) => ({
               title: bm.title,
               url: bm.url,
@@ -467,9 +447,12 @@ async function initPopup() {
           throw new Error(errorText);
         }
 
-        showStatus('Bookmarks imported successfully!', 'success');
+        const result = await response.json();
+        showStatus(
+          `Imported ${result.importedCount || 0} bookmarks (${result.skippedDuplicates || 0} duplicates skipped).`,
+          'success'
+        );
 
-        // Clear preview and state
         fetchedBookmarks = [];
         previewContainer.style.display = 'none';
         previewContainer.innerHTML = '';
@@ -489,30 +472,19 @@ async function initPopup() {
   }
 }
 
-// Event listeners
 document.addEventListener('DOMContentLoaded', initPopup);
 
-// Save configuration
 document.getElementById('saveConfig')?.addEventListener('click', async () => {
-  const dashboardUrl = document.getElementById('dashboardUrl').value.trim();
+  const dashboardUrl = document.getElementById('dashboardUrl').value.trim().replace(/\/$/, '');
   const userEmail = document.getElementById('userEmail').value.trim();
   const userPassword = document.getElementById('userPassword').value.trim();
   const extensionSecret = document.getElementById('extensionSecret')?.value?.trim() || null;
 
-  if (!dashboardUrl) {
-    showStatus('Please enter a dashboard URL', 'error');
-    return;
-  }
-  if (!userEmail) {
-    showStatus('Please enter your account email', 'error');
-    return;
-  }
-  if (!userPassword) {
-    showStatus('Please enter your account password', 'error');
+  if (!dashboardUrl || !userEmail || !userPassword) {
+    showStatus('Please fill in dashboard URL, email, and password', 'error');
     return;
   }
 
-  // Validate URL
   try {
     new URL(dashboardUrl);
   } catch {
@@ -520,41 +492,49 @@ document.getElementById('saveConfig')?.addEventListener('click', async () => {
     return;
   }
 
-  // Validate email
   if (!userEmail.includes('@')) {
     showStatus('Please enter a valid email', 'error');
     return;
   }
 
-  config.dashboardUrl = dashboardUrl;
-  config.userEmail = userEmail;
-  config.userPassword = userPassword;
-  config.userId = null; // Reset user ID so it gets fetched fresh
-  config.extensionSecret = extensionSecret;
+  try {
+    // Exchange password once for a revocable JWT session instead of persisting plaintext password.
+    const authResult = await signInWithCredentials(dashboardUrl, userEmail, userPassword, extensionSecret);
+    config.dashboardUrl = dashboardUrl;
+    config.userEmail = authResult.user.email;
+    config.userId = authResult.user.id;
+    config.accessToken = authResult.session.access_token;
+    config.refreshToken = authResult.session.refresh_token;
+    config.tokenExpiresAt = authResult.session.expires_at || null;
+    config.extensionSecret = extensionSecret;
 
-  await saveConfig();
-  showStatus('Configuration saved!', 'success');
+    await saveConfig();
+    showStatus('Signed in securely (password not stored)', 'success');
 
-  // Reload popup to show save section
-  setTimeout(() => {
-    window.location.reload();
-  }, 1500);
+    setTimeout(() => {
+      window.location.reload();
+    }, 1000);
+  } catch (err) {
+    showStatus(`Sign in failed: ${err.message}`, 'error');
+  }
 });
 
-// Open dashboard
 document.getElementById('openDashboard')?.addEventListener('click', () => {
   if (config.dashboardUrl) {
     chrome.tabs.create({ url: config.dashboardUrl });
   }
 });
 
-// Save tab
+document.getElementById('switchAccount')?.addEventListener('click', async () => {
+  await chrome.storage.sync.remove(['accessToken', 'refreshToken', 'tokenExpiresAt', 'userId', 'userPassword']);
+  window.location.reload();
+});
+
 document.getElementById('saveTab')?.addEventListener('click', async () => {
   const saveBtn = document.getElementById('saveTab');
   const originalText = saveBtn.innerHTML;
 
   try {
-    // Show loading state
     saveBtn.disabled = true;
     saveBtn.innerHTML = '<div class="loading"></div> Saving...';
 
@@ -562,7 +542,6 @@ document.getElementById('saveTab')?.addEventListener('click', async () => {
     const titleInput = document.querySelector('.tab-title-input');
     const description = document.getElementById('description').value.trim();
 
-    // Get selected category or new category
     const categorySelect = document.getElementById('categorySelect');
     const newCategoryInput = document.getElementById('newCategoryInput');
     let category = 'Recently Added';
@@ -578,41 +557,31 @@ document.getElementById('saveTab')?.addEventListener('click', async () => {
     const tabData = {
       url: tab.url,
       title: titleInput ? titleInput.value.trim() : (tab.title || 'Untitled'),
-      category: category,
+      category,
       description: description || null,
       favicon: getFaviconUrl(tab.url),
-      created_at: new Date().toISOString()
+      created_at: new Date().toISOString(),
     };
 
-    // Validate required fields
     if (!tabData.title.trim()) {
       throw new Error('Title cannot be empty');
     }
 
-    await saveTabToDatabase(tabData);
+    const result = await saveTabToDatabase(tabData);
+    const isDuplicate = Boolean(result?.data?.duplicate);
 
-    // Show success state
-    saveBtn.innerHTML = '<span class="saved-icon">✓</span> Saved to Dashboard!';
-    saveBtn.classList.add('btn-primary');
-    saveBtn.style.background = '#8ab4f8';
-    saveBtn.style.borderColor = '#8ab4f8';
-    saveBtn.style.color = '#121212';
+    saveBtn.innerHTML = isDuplicate ? 'Already Saved' : '<span class="saved-icon">✓</span> Saved & Profiled!';
+    showStatus(
+      isDuplicate ? 'Already in your Memorai archive.' : 'Website saved and queued for profiling.',
+      'success'
+    );
 
-    showStatus('Website saved successfully! Check your dashboard to see it.', 'success');
-
-    // Reset form
     document.getElementById('description').value = '';
 
-    // Reset button after delay
     setTimeout(() => {
       saveBtn.disabled = false;
       saveBtn.innerHTML = originalText;
-      saveBtn.style.background = '';
-      saveBtn.style.borderColor = '';
-      saveBtn.style.color = '';
-      saveBtn.classList.remove('btn-primary');
     }, 2000);
-
   } catch (error) {
     console.error('Save failed:', error);
     saveBtn.disabled = false;
@@ -621,12 +590,10 @@ document.getElementById('saveTab')?.addEventListener('click', async () => {
   }
 });
 
-// Auto-resize popup based on content
 function resizePopup() {
   const body = document.body;
   const height = body.scrollHeight;
   document.body.style.height = `${Math.min(height, 600)}px`;
 }
 
-// Call resize after content loads
 setTimeout(resizePopup, 100);

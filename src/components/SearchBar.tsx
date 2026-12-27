@@ -1,5 +1,6 @@
 import React, { forwardRef } from 'react';
-import { Search, Sparkles, X } from 'lucide-react';
+import { Search, Target, X } from 'lucide-react';
+import type { ParsedSearchIntent, SearchFilters } from '../types';
 
 interface SearchBarProps {
   value: string;
@@ -11,18 +12,38 @@ interface SearchBarProps {
   onSuggestionClick?: (suggestion: string) => void;
   isAIModeEnabled?: boolean;
   onAIModeToggle?: () => void;
+  filters?: SearchFilters;
+  onFiltersChange?: (filters: SearchFilters) => void;
+  parsedIntent?: ParsedSearchIntent | null;
 }
+
+const PRICING_OPTIONS = [
+  { value: 'free', label: 'Free' },
+  { value: 'open_source', label: 'Open Source' },
+  { value: 'freemium', label: 'Freemium' },
+  { value: 'paid', label: 'Paid' },
+];
+
+const HOSTING_OPTIONS = [
+  { value: 'self_hosted', label: 'Self-Hosted' },
+  { value: 'cloud_saas', label: 'Cloud SaaS' },
+  { value: 'browser_app', label: 'Browser App' },
+  { value: 'api_sdk', label: 'API / SDK' },
+];
 
 const SearchBar = forwardRef<HTMLInputElement, SearchBarProps>(({
   value,
   onChange,
   onSearch,
   isSearchingAI = false,
-  placeholder = 'Filter or ask AI...',
+  placeholder = 'Filter or describe what you need...',
   suggestion,
   onSuggestionClick,
   isAIModeEnabled = false,
   onAIModeToggle,
+  filters,
+  onFiltersChange,
+  parsedIntent,
 }, ref) => {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
@@ -39,6 +60,19 @@ const SearchBar = forwardRef<HTMLInputElement, SearchBarProps>(({
       onSuggestionClick(suggestion);
     }
   };
+
+  const toggleFilter = (group: 'pricingModel' | 'hostingType', val: string) => {
+    if (!onFiltersChange) return;
+    const current = filters?.[group] || [];
+    const exists = current.includes(val);
+    const updated = exists ? current.filter((v) => v !== val) : [...current, val];
+    onFiltersChange({
+      ...filters,
+      [group]: updated,
+    });
+  };
+
+  const activeFilterCount = (filters?.pricingModel?.length || 0) + (filters?.hostingType?.length || 0);
 
   return (
     <div className="relative w-full">
@@ -64,8 +98,8 @@ const SearchBar = forwardRef<HTMLInputElement, SearchBarProps>(({
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={handleKeyDown}
-          aria-label="Filter library or ask AI"
-          placeholder={isAIModeEnabled ? 'Ask by intent (press Enter)...' : placeholder}
+          aria-label="Filter library or describe the website you need"
+          placeholder={isAIModeEnabled ? 'Describe what you want (press Enter)...' : placeholder}
           className="flex-1 min-w-0 bg-transparent border-0 p-0 font-body text-body-sm text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant focus:outline-none focus-visible:outline-none"
         />
 
@@ -93,7 +127,7 @@ const SearchBar = forwardRef<HTMLInputElement, SearchBarProps>(({
             disabled={isSearchingAI}
             className="inline-flex items-center px-2.5 py-1 rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface font-label text-label-sm hover:opacity-90 transition-opacity duration-state-change shrink-0 disabled:opacity-45"
           >
-            {isSearchingAI ? 'Searching...' : 'Ask'}
+            {isSearchingAI ? 'Searching...' : 'Find'}
           </button>
         )}
 
@@ -102,19 +136,99 @@ const SearchBar = forwardRef<HTMLInputElement, SearchBarProps>(({
             type="button"
             onClick={onAIModeToggle}
             aria-pressed={isAIModeEnabled}
-            aria-label={isAIModeEnabled ? 'Disable AI semantic search' : 'Enable AI semantic search'}
-            title={isAIModeEnabled ? 'AI Semantic Search active (press Enter to query)' : 'Switch to AI Semantic Search'}
+            aria-label={isAIModeEnabled ? 'Disable intent search' : 'Enable intent search'}
+            title={isAIModeEnabled ? 'Intent Search active (press Enter to query)' : 'Switch to Intent Search'}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-label text-label-sm transition-colors duration-state-change shrink-0 ${
               isAIModeEnabled
                 ? 'bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary'
                 : 'bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container hover:border-light-outline'
             }`}
           >
-            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>AI Semantic</span>
+            <Target className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Intent</span>
           </button>
         )}
       </div>
+
+      {isAIModeEnabled && onFiltersChange && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5" aria-label="Search constraints">
+          {PRICING_OPTIONS.map((opt) => {
+            const active = filters?.pricingModel?.includes(opt.value) ?? false;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => toggleFilter('pricingModel', opt.value)}
+                className={`px-2 py-0.5 rounded-full font-label text-label-sm border transition-colors duration-state-change ${
+                  active
+                    ? 'bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary border-transparent'
+                    : 'bg-light-surface-container-low dark:bg-dark-surface-container-low border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+          {HOSTING_OPTIONS.map((opt) => {
+            const active = filters?.hostingType?.includes(opt.value) ?? false;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => toggleFilter('hostingType', opt.value)}
+                className={`px-2 py-0.5 rounded-full font-label text-label-sm border transition-colors duration-state-change ${
+                  active
+                    ? 'bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary border-transparent'
+                    : 'bg-light-surface-container-low dark:bg-dark-surface-container-low border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+          {activeFilterCount > 0 && (
+            <button
+              type="button"
+              onClick={() => onFiltersChange({})}
+              className="px-2 py-0.5 rounded-full font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface underline"
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      )}
+
+      {isAIModeEnabled && parsedIntent && (parsedIntent.constraints.alternativesTo.length > 0 || parsedIntent.constraints.pricingModel.length > 0 || parsedIntent.constraints.hostingType.length > 0) && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+          <span>Parsed intent:</span>
+          {parsedIntent.constraints.alternativesTo.map((alt) => (
+            <span
+              key={`alt-${alt}`}
+              className="px-2 py-0.5 rounded-sm bg-light-tertiary-container dark:bg-dark-tertiary-container text-light-on-tertiary-container dark:text-dark-on-tertiary-container"
+            >
+              alt:{alt}
+            </span>
+          ))}
+          {parsedIntent.constraints.pricingModel.map((p) => (
+            <span
+              key={`price-${p}`}
+              className="px-2 py-0.5 rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high"
+            >
+              {p}
+            </span>
+          ))}
+          {parsedIntent.constraints.hostingType.map((h) => (
+            <span
+              key={`host-${h}`}
+              className="px-2 py-0.5 rounded-sm bg-light-surface-container-high dark:bg-dark-surface-container-high"
+            >
+              {h}
+            </span>
+          ))}
+        </div>
+      )}
 
       {suggestion && value && !isAIModeEnabled && (
         <div
